@@ -1,0 +1,15 @@
+[package]
+name = "lokey-access"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+lokey-buffer.workspace = true
+lokey-common.workspace = true
+lokey-storage.workspace = true
+
+[lints]
+workspace = true

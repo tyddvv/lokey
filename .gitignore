@@ -1,0 +1,32 @@
+# Build artifacts
+/target/
+
+# Local planning & notes
+/lokey_roadmap.md
+*roadmap*.md
+
+# Runtime database files & local cluster state
+/.lokey/
+/data/
+*.seg
+*.wal
+*.clog
+*.snap
+*.sock
+*.pid
+
+# Profiling & benchmark outputs
+perf.data*
+*.folded
+flamegraph*.svg
+*.profraw
+*.profdata
+*.trace
+
+# Editor & OS files
+.DS_Store
+.idea/
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+*.swp

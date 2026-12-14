@@ -1,0 +1,23 @@
+[package]
+name = "lokeyd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+lokey-access.workspace = true
+lokey-buffer.workspace = true
+lokey-catalog.workspace = true
+lokey-common.workspace = true
+lokey-execution.workspace = true
+lokey-raft.workspace = true
+lokey-rpc.workspace = true
+lokey-sql.workspace = true
+lokey-storage.workspace = true
+lokey-txn.workspace = true
+lokey-wal.workspace = true
+
+[lints]
+workspace = true

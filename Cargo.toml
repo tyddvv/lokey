@@ -1,0 +1,75 @@
+[workspace]
+resolver = "3"
+members = [
+    "bin/lokey-cli",
+    "bin/lokeyd",
+    "crates/access",
+    "crates/buffer",
+    "crates/catalog",
+    "crates/common",
+    "crates/execution",
+    "crates/raft",
+    "crates/rpc",
+    "crates/sql",
+    "crates/storage",
+    "crates/txn",
+    "crates/wal",
+]
+default-members = [
+    "bin/lokey-cli",
+    "bin/lokeyd",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+repository = "https://github.com/tyddvv/lokey"
+publish = false
+
+[workspace.dependencies]
+lokey-access = { path = "crates/access" }
+lokey-buffer = { path = "crates/buffer" }
+lokey-catalog = { path = "crates/catalog" }
+lokey-common = { path = "crates/common" }
+lokey-execution = { path = "crates/execution" }
+lokey-raft = { path = "crates/raft" }
+lokey-rpc = { path = "crates/rpc" }
+lokey-sql = { path = "crates/sql" }
+lokey-storage = { path = "crates/storage" }
+lokey-txn = { path = "crates/txn" }
+lokey-wal = { path = "crates/wal" }
+
+[workspace.lints.rust]
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unreachable_pub = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+print_stderr = "warn"
+print_stdout = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "warn"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = "line-tables-only"
+
+# Dedicated profiling target for samply / perf / cargo-flamegraph with full DWARF symbols
+[profile.profiling]
+inherits = "release"
+debug = true
+strip = false
+
+[profile.bench]
+inherits = "release"
+debug = "line-tables-only"
