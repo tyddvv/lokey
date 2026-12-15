@@ -14,6 +14,7 @@ pub mod fsm;
 pub mod page;
 pub mod smgr;
 pub mod tuple;
+pub mod vm;
 
 pub use checksum::{crc32c, pg_checksum_page};
 pub use cluster::ClusterDataDir;
@@ -29,3 +30,4 @@ pub use smgr::MdStorageManager;
 pub use tuple::{
     HeapTuple, HeapTupleHeaderData, SIZEOF_HEAP_TUPLE_HEADER, heap_infomask, heap_infomask2,
 };
+pub use vm::{VM_BLOCKS_PER_PAGE, VisibilityMap, VmFlags};
