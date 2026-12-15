@@ -7,9 +7,13 @@
 
 pub mod error;
 pub mod page;
+pub mod tuple;
 
 pub use error::StorageError;
 pub use page::{
     BLCKSZ, ItemIdData, LpFlags, MAX_PAGE_ITEM_SIZE, MAXALIGN, PG_PAGE_LAYOUT_VERSION, Page,
     PageHeaderData, SIZEOF_PAGE_HEADER, maxalign, pd_flags,
+};
+pub use tuple::{
+    HeapTuple, HeapTupleHeaderData, SIZEOF_HEAP_TUPLE_HEADER, heap_infomask, heap_infomask2,
 };
