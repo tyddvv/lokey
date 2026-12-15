@@ -10,6 +10,7 @@ pub mod cluster;
 pub mod config;
 pub mod control;
 pub mod error;
+pub mod fsm;
 pub mod page;
 pub mod smgr;
 pub mod tuple;
@@ -19,6 +20,7 @@ pub use cluster::ClusterDataDir;
 pub use config::PgConfig;
 pub use control::{ControlFileData, DbState, PG_CONTROL_FILE_SIZE, PG_CONTROL_VERSION};
 pub use error::StorageError;
+pub use fsm::{FSM_BLOCKS_PER_PAGE, FSM_GRAIN_BYTES, FreeSpaceMap, FsmPage};
 pub use page::{
     BLCKSZ, ItemIdData, LpFlags, MAX_PAGE_ITEM_SIZE, MAXALIGN, PG_PAGE_LAYOUT_VERSION, Page,
     PageHeaderData, SIZEOF_PAGE_HEADER, maxalign, pd_flags,
