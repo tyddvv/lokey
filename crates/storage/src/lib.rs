@@ -6,11 +6,17 @@
 )]
 
 pub mod checksum;
+pub mod cluster;
+pub mod config;
+pub mod control;
 pub mod error;
 pub mod page;
 pub mod tuple;
 
 pub use checksum::{crc32c, pg_checksum_page};
+pub use cluster::ClusterDataDir;
+pub use config::PgConfig;
+pub use control::{ControlFileData, DbState, PG_CONTROL_FILE_SIZE, PG_CONTROL_VERSION};
 pub use error::StorageError;
 pub use page::{
     BLCKSZ, ItemIdData, LpFlags, MAX_PAGE_ITEM_SIZE, MAXALIGN, PG_PAGE_LAYOUT_VERSION, Page,
