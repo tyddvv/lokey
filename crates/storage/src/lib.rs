@@ -5,10 +5,12 @@
     html_favicon_url = "https://raw.githubusercontent.com/tyddvv/lokey/main/assets/logo.png"
 )]
 
+pub mod checksum;
 pub mod error;
 pub mod page;
 pub mod tuple;
 
+pub use checksum::{crc32c, pg_checksum_page};
 pub use error::StorageError;
 pub use page::{
     BLCKSZ, ItemIdData, LpFlags, MAX_PAGE_ITEM_SIZE, MAXALIGN, PG_PAGE_LAYOUT_VERSION, Page,
