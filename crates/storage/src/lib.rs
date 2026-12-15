@@ -11,6 +11,7 @@ pub mod config;
 pub mod control;
 pub mod error;
 pub mod page;
+pub mod smgr;
 pub mod tuple;
 
 pub use checksum::{crc32c, pg_checksum_page};
@@ -22,6 +23,7 @@ pub use page::{
     BLCKSZ, ItemIdData, LpFlags, MAX_PAGE_ITEM_SIZE, MAXALIGN, PG_PAGE_LAYOUT_VERSION, Page,
     PageHeaderData, SIZEOF_PAGE_HEADER, maxalign, pd_flags,
 };
+pub use smgr::MdStorageManager;
 pub use tuple::{
     HeapTuple, HeapTupleHeaderData, SIZEOF_HEAP_TUPLE_HEADER, heap_infomask, heap_infomask2,
 };
