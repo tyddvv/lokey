@@ -9,6 +9,7 @@ pub mod checksum;
 pub mod cluster;
 pub mod config;
 pub mod control;
+pub mod datum;
 pub mod error;
 pub mod fsm;
 pub mod page;
@@ -20,6 +21,7 @@ pub use checksum::{crc32c, pg_checksum_page};
 pub use cluster::ClusterDataDir;
 pub use config::PgConfig;
 pub use control::{ControlFileData, DbState, PG_CONTROL_FILE_SIZE, PG_CONTROL_VERSION};
+pub use datum::{DataType, Datum, PgNumeric, decode_column, decode_row, encode_row};
 pub use error::StorageError;
 pub use fsm::{FSM_BLOCKS_PER_PAGE, FSM_GRAIN_BYTES, FreeSpaceMap, FsmPage};
 pub use page::{
