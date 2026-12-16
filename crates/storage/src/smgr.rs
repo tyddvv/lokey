@@ -76,6 +76,16 @@ impl VfdPool {
         self.entries
             .retain(|k, _| !(k.locator == locator && k.fork == fork));
     }
+
+    fn invalidate_segments_after(
+        &mut self,
+        locator: RelFileLocator,
+        fork: ForkNumber,
+        keep_last_seg: u32,
+    ) {
+        self.entries
+            .retain(|k, _| !(k.locator == locator && k.fork == fork && k.seg_no > keep_last_seg));
+    }
 }
 
 /// Physical storage manager routing `(RelFileLocator, ForkNumber, BlockNumber)` requests
@@ -359,6 +369,67 @@ impl MdStorageManager {
             file.sync_data()?;
             seg_no += 1;
         }
+        Ok(())
+    }
+
+    /// Shrinks `(locator, fork)` down to `target_blocks` 8 KB blocks (`mdtruncate` in PostgreSQL),
+    /// resizing the tail retained segment and unlinking any higher `.1`, `.2`, ... segment files.
+    /// Segment 0 itself is retained as a 0-byte file when `target_blocks == 0`.
+    pub fn truncate_fork(
+        &self,
+        locator: RelFileLocator,
+        fork: ForkNumber,
+        target_blocks: BlockNumber,
+    ) -> Result<(), StorageError> {
+        let _ext_guard = self
+            .extend_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let current_blocks = self.nblocks(locator, fork)?;
+        if target_blocks > current_blocks {
+            return Err(StorageError::BlockOutOfRange {
+                block_num: target_blocks,
+                total_blocks: current_blocks,
+            });
+        }
+        if target_blocks == current_blocks {
+            return Ok(());
+        }
+
+        let (keep_last_seg, blocks_in_last_seg) = if target_blocks == 0 {
+            (0u32, 0u32)
+        } else {
+            let last_blk = target_blocks - 1;
+            let seg = last_blk / self.segment_blocks;
+            let retain_in_seg = target_blocks - seg * self.segment_blocks;
+            (seg, retain_in_seg)
+        };
+
+        let retained_file = self.open_segment(locator, fork, keep_last_seg, false)?;
+        retained_file.set_len((blocks_in_last_seg as u64) * (BLCKSZ as u64))?;
+        if self.fsync_enabled {
+            retained_file.sync_data()?;
+        }
+
+        {
+            let mut guard = self
+                .vfd_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.invalidate_segments_after(locator, fork, keep_last_seg);
+        }
+
+        let mut drop_seg = keep_last_seg + 1;
+        loop {
+            let path = self.paths.relation_segment_path(locator, fork, drop_seg)?;
+            match fs::remove_file(&path) {
+                Ok(()) => drop_seg += 1,
+                Err(e) if e.kind() == ErrorKind::NotFound => break,
+                Err(e) => return Err(StorageError::Io(e)),
+            }
+        }
+
         Ok(())
     }
 

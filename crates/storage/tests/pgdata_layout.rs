@@ -234,3 +234,163 @@ fn fsm_and_vm_span_multiple_metadata_pages() {
     assert!(!cleared.is_all_visible());
     assert!(!cleared.is_all_frozen());
 }
+
+#[test]
+fn full_btc_usdt_crud_hot_update_defrag_and_truncate_on_raw_files() {
+    use lokey_common::ItemPointerData;
+    use lokey_storage::{
+        DataType, Datum, HeapTupleHeaderData, LpFlags, PgNumeric, decode_row, encode_row,
+        heap_infomask, heap_infomask2,
+    };
+
+    let tmp = TempPgData::new("btc_crud");
+    let cluster = ClusterDataDir::initdb(
+        &tmp.0,
+        PgConfig {
+            fsync: false,
+            data_checksums: true,
+            ..PgConfig::default()
+        },
+    )
+    .expect("initdb");
+    let smgr = MdStorageManager::with_options(cluster.paths.clone(), 4, true, false, 16);
+    let btc_rel = RelFileLocator::new_in_db(POSTGRES_DB_OID, FIRST_NORMAL_OID);
+
+    let btc_schema = [
+        DataType::Int8,    // trade_id
+        DataType::Int8,    // ts_ms
+        DataType::Numeric, // price NUMERIC(18,8)
+        DataType::Numeric, // qty NUMERIC(18,8)
+        DataType::Numeric, // quote_qty NUMERIC(18,8)
+        DataType::Boolean, // is_buyer_maker
+        DataType::Boolean, // is_best_match
+    ];
+
+    let make_row = |trade_id: i64, price_e8: i128, qty_e8: i128, quote_e8: i128, maker: bool| {
+        [
+            Datum::Int8(trade_id),
+            Datum::Int8(1_672_531_200_123),
+            Datum::Numeric(PgNumeric::from_scaled_i128(price_e8, 8).expect("price")),
+            Datum::Numeric(PgNumeric::from_scaled_i128(qty_e8, 8).expect("qty")),
+            Datum::Numeric(PgNumeric::from_scaled_i128(quote_e8, 8).expect("quote")),
+            Datum::Bool(maker),
+            Datum::Bool(true),
+        ]
+    };
+
+    let mut page = Page::new_heap();
+    let mut data_buf = Vec::new();
+    let mut null_buf = Vec::new();
+
+    // 1. INSERT two BTC/USDT trade rows into block 0; verify self-referencing `t_ctid`.
+    let row1 = make_row(1001, 6_423_150_000_000, 12_500_000, 802_893_750_000, false);
+    let mask1 = encode_row(&btc_schema, &row1, &mut data_buf, &mut null_buf).expect("encode 1");
+    let hdr1 = HeapTupleHeaderData {
+        t_xmin: 10,
+        t_xmax: 0,
+        t_cid: 0,
+        t_ctid: ItemPointerData::INVALID,
+        t_infomask2: btc_schema.len() as u16,
+        t_infomask: mask1 | heap_infomask::HEAP_XMIN_COMMITTED | heap_infomask::HEAP_XMAX_INVALID,
+        t_hoff: HeapTupleHeaderData::compute_hoff(btc_schema.len() as u16, !null_buf.is_empty()),
+    };
+    let (slot1, tid1) = page
+        .insert_heap_tuple(0, &hdr1, None, &data_buf)
+        .expect("insert row 1");
+    assert_eq!(slot1, 1);
+    assert_eq!(tid1, ItemPointerData::new(0, 1));
+
+    let row2 = make_row(1002, 6_423_200_000_000, 50_000_000, 3_211_600_000_000, true);
+    let mask2 = encode_row(&btc_schema, &row2, &mut data_buf, &mut null_buf).expect("encode 2");
+    let hdr2 = HeapTupleHeaderData { t_xmin: 11, ..hdr1 };
+    let _ = mask2;
+    let (slot2, tid2) = page
+        .insert_heap_tuple(0, &hdr2, None, &data_buf)
+        .expect("insert row 2");
+    assert_eq!(slot2, 2);
+    assert_eq!(tid2, ItemPointerData::new(0, 2));
+
+    // 2. HOT UPDATE row 1 -> new version at slot 3; chain slot 1 `t_ctid -> (0, 3)`.
+    let row1_v2 = make_row(1001, 6_423_500_000_000, 12_500_000, 802_937_500_000, false);
+    let mask1_v2 =
+        encode_row(&btc_schema, &row1_v2, &mut data_buf, &mut null_buf).expect("encode v2");
+    let hdr1_v2 = HeapTupleHeaderData {
+        t_xmin: 12,
+        t_xmax: 0,
+        t_cid: 0,
+        t_ctid: ItemPointerData::INVALID,
+        t_infomask2: (btc_schema.len() as u16) | heap_infomask2::HEAP_ONLY_TUPLE,
+        t_infomask: mask1_v2
+            | heap_infomask::HEAP_XMIN_COMMITTED
+            | heap_infomask::HEAP_XMAX_INVALID,
+        t_hoff: HeapTupleHeaderData::compute_hoff(btc_schema.len() as u16, false),
+    };
+    let (slot3, tid3) = page
+        .insert_heap_tuple(0, &hdr1_v2, None, &data_buf)
+        .expect("insert v2");
+    assert_eq!(slot3, 3);
+    page.mark_tuple_updated(slot1, 12, 0, tid3, true)
+        .expect("mark old updated");
+
+    let old_v1 = page.get_heap_tuple(slot1).expect("ok").expect("present");
+    assert_eq!(old_v1.header.t_xmax, 12);
+    assert_eq!(old_v1.header.t_ctid, tid3);
+    assert_ne!(
+        old_v1.header.t_infomask2 & heap_infomask2::HEAP_HOT_UPDATED,
+        0
+    );
+
+    // 3. DELETE row 2, prune slot 1 -> LP_REDIRECT(3) and slot 2 -> LP_DEAD, then defragment!
+    page.mark_tuple_deleted(slot2, 13, 0).expect("delete row 2");
+    page.set_item_redirect(slot1, slot3).expect("hot redirect");
+    page.mark_item_dead(slot2).expect("mark dead");
+    let reclaimed = page.repair_fragmentation().expect("defragment");
+    assert!(reclaimed >= 100);
+    assert_eq!(
+        page.get_item_id(slot1).expect("slot1").lp_flags(),
+        LpFlags::Redirect
+    );
+    assert_eq!(page.get_item_id(slot1).expect("slot1").lp_off(), slot3);
+    assert_eq!(
+        page.get_item_id(slot2).expect("slot2").lp_flags(),
+        LpFlags::Dead
+    );
+
+    // Persist block 0 to disk, plus 6 extra blocks (blocks 0..7 across `.0` and `.1` segments).
+    smgr.extend_page(btc_rel, ForkNumber::Main, &mut page)
+        .expect("persist blk 0");
+    for _ in 1..7 {
+        let mut blank = Page::new_heap();
+        smgr.extend_page(btc_rel, ForkNumber::Main, &mut blank)
+            .expect("extend");
+    }
+    assert!(tmp.0.join("base/5/16384.1").is_file());
+
+    // 4. SELECT back from raw disk file via redirect slot 1 -> target slot 3 and decode row!
+    let mut disk_page = Page::new_heap();
+    smgr.read_page(btc_rel, ForkNumber::Main, 0, &mut disk_page)
+        .expect("read blk 0");
+    let lp1 = disk_page.get_item_id(1).expect("lp1");
+    assert_eq!(lp1.lp_flags(), LpFlags::Redirect);
+    let target_slot = lp1.lp_off();
+    let live_tup = disk_page
+        .get_heap_tuple(target_slot)
+        .expect("valid")
+        .expect("live");
+    assert_eq!(live_tup.header.t_ctid, ItemPointerData::new(0, 3));
+
+    let mut decoded = Vec::new();
+    decode_row(&btc_schema, &live_tup, &mut decoded).expect("decode btc row");
+    assert_eq!(decoded, row1_v2);
+
+    // 5. Truncate relation from 7 blocks down to 2 blocks (unlinks segment `.1`!) and then to 0.
+    smgr.truncate_fork(btc_rel, ForkNumber::Main, 2)
+        .expect("truncate to 2");
+    assert_eq!(smgr.nblocks(btc_rel, ForkNumber::Main).expect("nblocks"), 2);
+    assert!(!tmp.0.join("base/5/16384.1").exists());
+
+    smgr.truncate_fork(btc_rel, ForkNumber::Main, 0)
+        .expect("truncate to 0");
+    assert_eq!(smgr.nblocks(btc_rel, ForkNumber::Main).expect("nblocks"), 0);
+    assert!(tmp.0.join("base/5/16384").is_file());
+}
