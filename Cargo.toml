@@ -1,19 +1,19 @@
 [workspace]
 resolver = "3"
 members = [
+    "access",
     "bin/lokey-cli",
     "bin/lokeyd",
-    "crates/access",
-    "crates/buffer",
-    "crates/catalog",
-    "crates/common",
-    "crates/execution",
-    "crates/raft",
-    "crates/rpc",
-    "crates/sql",
-    "crates/storage",
-    "crates/txn",
-    "crates/wal",
+    "buffer",
+    "catalog",
+    "common",
+    "execution",
+    "raft",
+    "rpc",
+    "sql",
+    "storage",
+    "txn",
+    "wal",
 ]
 default-members = [
     "bin/lokey-cli",
@@ -29,17 +29,17 @@ repository = "https://github.com/tyddvv/lokey"
 publish = false
 
 [workspace.dependencies]
-lokey-access = { path = "crates/access" }
-lokey-buffer = { path = "crates/buffer" }
-lokey-catalog = { path = "crates/catalog" }
-lokey-common = { path = "crates/common" }
-lokey-execution = { path = "crates/execution" }
-lokey-raft = { path = "crates/raft" }
-lokey-rpc = { path = "crates/rpc" }
-lokey-sql = { path = "crates/sql" }
-lokey-storage = { path = "crates/storage" }
-lokey-txn = { path = "crates/txn" }
-lokey-wal = { path = "crates/wal" }
+lokey-access = { path = "access" }
+lokey-buffer = { path = "buffer" }
+lokey-catalog = { path = "catalog" }
+lokey-common = { path = "common" }
+lokey-execution = { path = "execution" }
+lokey-raft = { path = "raft" }
+lokey-rpc = { path = "rpc" }
+lokey-sql = { path = "sql" }
+lokey-storage = { path = "storage" }
+lokey-txn = { path = "txn" }
+lokey-wal = { path = "wal" }
 
 [workspace.lints.rust]
 missing_debug_implementations = "warn"
