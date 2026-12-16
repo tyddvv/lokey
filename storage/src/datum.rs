@@ -4,6 +4,8 @@
 use std::borrow::Cow;
 use std::fmt;
 
+use lokey_common::{Oid, RelFileNumber};
+
 use crate::error::StorageError;
 use crate::page::MAX_PAGE_ITEM_SIZE;
 use crate::pglz::{pglz_compress, pglz_decompress};
@@ -14,11 +16,86 @@ use crate::tuple::{HeapTuple, heap_infomask};
 /// TOAST chunking when a companion TOAST table is attached).
 pub const TOAST_TUPLE_THRESHOLD: usize = 2_000;
 
+/// Exact on-disk byte size of a `varattrib_1b_e` external TOAST pointer (`[0x01, 18]` + 16-byte `varatt_external`).
+pub const SIZEOF_TOAST_POINTER_VARLENA: usize = 18;
+
+const VARTAG_EXTERNAL_SENTINEL: u8 = 0x01;
+const VARTAG_ONDISK: u8 = 18;
+const VA_EXTINFO_UNCOMPRESSED_TAG: u32 = 2 << 30;
+
 /// Minimum single-attribute length eligible for inline TOAST compression (`256` bytes in PostgreSQL).
 const MIN_INLINE_COMPRESS_ATTR_LEN: usize = 256;
 
-/// Lower 30-bit mask for `va_tcinfo` raw uncompressed byte size (`VARLENA_EXTSIZE_MASK`).
+/// Lower 30-bit mask for `va_tcinfo` / `va_extinfo` byte size (`VARLENA_EXTSIZE_MASK`).
 const VA_TCINFO_RAWSIZE_MASK: u32 = 0x3FFF_FFFF;
+
+/// 16-byte PostgreSQL out-of-line TOAST pointer payload (`varatt_external` in `varatt.h`),
+/// preceded on disk by the 2-byte `varattrib_1b_e` tag `[0x01, 18]` (18 bytes total, 1-byte aligned).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToastPointer {
+    /// Original uncompressed attribute byte length (`va_rawsize`).
+    pub raw_size: u32,
+    /// Total stored byte length across all chunks in the TOAST relation (`va_extinfo & 0x3FFF_FFFF`).
+    pub ext_size: u32,
+    /// `true` if the chunk stream in the TOAST relation is `PGLZ`-compressed.
+    pub is_compressed: bool,
+    /// Unique identifier (`chunk_id`) of this value inside the companion TOAST relation (`va_valueid`).
+    pub value_id: Oid,
+    /// File number / OID of the companion TOAST relation (`va_toastrelid`).
+    pub toast_rel_id: RelFileNumber,
+}
+
+impl ToastPointer {
+    pub fn to_varlena_bytes(self) -> [u8; SIZEOF_TOAST_POINTER_VARLENA] {
+        let mut out = [0u8; SIZEOF_TOAST_POINTER_VARLENA];
+        out[0] = VARTAG_EXTERNAL_SENTINEL;
+        out[1] = VARTAG_ONDISK;
+        out[2..6].copy_from_slice(&self.raw_size.to_le_bytes());
+        let comp_tag = if self.is_compressed {
+            0
+        } else {
+            VA_EXTINFO_UNCOMPRESSED_TAG
+        };
+        let va_extinfo = (self.ext_size & VA_TCINFO_RAWSIZE_MASK) | comp_tag;
+        out[6..10].copy_from_slice(&va_extinfo.to_le_bytes());
+        out[10..14].copy_from_slice(&self.value_id.to_le_bytes());
+        out[14..18].copy_from_slice(&self.toast_rel_id.to_le_bytes());
+        out
+    }
+
+    pub fn from_varlena_bytes(raw: &[u8]) -> Result<Self, StorageError> {
+        if raw.len() < SIZEOF_TOAST_POINTER_VARLENA
+            || raw[0] != VARTAG_EXTERNAL_SENTINEL
+            || raw[1] != VARTAG_ONDISK
+        {
+            return Err(StorageError::InvalidTupleLayout {
+                reason: "invalid 18-byte varattrib_1b_e external TOAST pointer header",
+            });
+        }
+        let raw_size = u32::from_le_bytes([raw[2], raw[3], raw[4], raw[5]]);
+        let va_extinfo = u32::from_le_bytes([raw[6], raw[7], raw[8], raw[9]]);
+        let ext_size = va_extinfo & VA_TCINFO_RAWSIZE_MASK;
+        let comp_id = va_extinfo >> 30;
+        let is_compressed = match comp_id {
+            0 => true,
+            2 => false,
+            _ => {
+                return Err(StorageError::InvalidTupleLayout {
+                    reason: "unsupported compression tag in varatt_external.va_extinfo",
+                });
+            }
+        };
+        let value_id = u32::from_le_bytes([raw[10], raw[11], raw[12], raw[13]]);
+        let toast_rel_id = u32::from_le_bytes([raw[14], raw[15], raw[16], raw[17]]);
+        Ok(Self {
+            raw_size,
+            ext_size,
+            is_compressed,
+            value_id,
+            toast_rel_id,
+        })
+    }
+}
 
 // PostgreSQL `NumericChoice` header bitfield masks (`src/backend/utils/adt/numeric.c`).
 const NUMERIC_SIGN_MASK: u16 = 0xC000;
@@ -567,6 +644,8 @@ pub enum Datum<'a> {
     Numeric(PgNumeric),
     Text(Cow<'a, str>),
     Bytea(Cow<'a, [u8]>),
+    /// Out-of-line 18-byte external TOAST pointer (`varattrib_1b_e`) referencing chunks in a TOAST table.
+    ToastPointer(ToastPointer),
 }
 
 impl<'a> Datum<'a> {
@@ -654,7 +733,14 @@ fn skip_varlena(data: &[u8], mut offset: usize) -> Result<usize, StorageError> {
     }
 
     let first = data[offset];
-    if (first & 0x01) == 0x01 && first != 0x01 {
+    if first == VARTAG_EXTERNAL_SENTINEL {
+        if offset + SIZEOF_TOAST_POINTER_VARLENA > data.len() || data[offset + 1] != VARTAG_ONDISK {
+            return Err(StorageError::InvalidTupleLayout {
+                reason: "truncated or invalid external TOAST pointer",
+            });
+        }
+        Ok(offset + SIZEOF_TOAST_POINTER_VARLENA)
+    } else if (first & 0x01) == 0x01 {
         let total_len = (first >> 1) as usize;
         if total_len < 1 || offset + total_len > data.len() {
             return Err(StorageError::InvalidTupleLayout {
@@ -689,10 +775,18 @@ fn skip_varlena(data: &[u8], mut offset: usize) -> Result<usize, StorageError> {
     }
 }
 
+enum DecodedVarlena<'a> {
+    Inline(Cow<'a, [u8]>),
+    External(ToastPointer),
+}
+
 /// Reads a PostgreSQL `varlena` field starting at `offset` inside `data`, matching `att_align_pointer`
-/// (`src/include/access/tupmacs.h`), returning zero-copy `Cow::Borrowed` for uncompressed inline fields
-/// or `Cow::Owned` after `PGLZ` decompression for `va_compressed` fields.
-fn read_varlena(data: &[u8], mut offset: usize) -> Result<(Cow<'_, [u8]>, usize), StorageError> {
+/// (`src/include/access/tupmacs.h`), returning zero-copy `Cow::Borrowed`, `PGLZ`-decompressed `Cow::Owned`,
+/// or an external [`ToastPointer`].
+fn read_varlena(
+    data: &[u8],
+    mut offset: usize,
+) -> Result<(DecodedVarlena<'_>, usize), StorageError> {
     if offset >= data.len() {
         return Err(StorageError::InvalidTupleLayout {
             reason: "unexpected end of tuple data before varlena header",
@@ -709,7 +803,19 @@ fn read_varlena(data: &[u8], mut offset: usize) -> Result<(Cow<'_, [u8]>, usize)
     }
 
     let first = data[offset];
-    if (first & 0x01) == 0x01 && first != 0x01 {
+    if first == VARTAG_EXTERNAL_SENTINEL {
+        if offset + SIZEOF_TOAST_POINTER_VARLENA > data.len() {
+            return Err(StorageError::InvalidTupleLayout {
+                reason: "truncated 18-byte external TOAST pointer",
+            });
+        }
+        let ptr =
+            ToastPointer::from_varlena_bytes(&data[offset..offset + SIZEOF_TOAST_POINTER_VARLENA])?;
+        Ok((
+            DecodedVarlena::External(ptr),
+            offset + SIZEOF_TOAST_POINTER_VARLENA,
+        ))
+    } else if (first & 0x01) == 0x01 {
         let total_len = (first >> 1) as usize;
         if total_len < 1 || offset + total_len > data.len() {
             return Err(StorageError::InvalidTupleLayout {
@@ -717,7 +823,7 @@ fn read_varlena(data: &[u8], mut offset: usize) -> Result<(Cow<'_, [u8]>, usize)
             });
         }
         Ok((
-            Cow::Borrowed(&data[offset + 1..offset + total_len]),
+            DecodedVarlena::Inline(Cow::Borrowed(&data[offset + 1..offset + total_len])),
             offset + total_len,
         ))
     } else if (first & 0x03) == 0x00 {
@@ -739,7 +845,7 @@ fn read_varlena(data: &[u8], mut offset: usize) -> Result<(Cow<'_, [u8]>, usize)
             });
         }
         Ok((
-            Cow::Borrowed(&data[offset + 4..offset + total_len]),
+            DecodedVarlena::Inline(Cow::Borrowed(&data[offset + 4..offset + total_len])),
             offset + total_len,
         ))
     } else if (first & 0x03) == 0x02 {
@@ -774,7 +880,10 @@ fn read_varlena(data: &[u8], mut offset: usize) -> Result<(Cow<'_, [u8]>, usize)
         }
         let raw_len = (va_tcinfo & VA_TCINFO_RAWSIZE_MASK) as usize;
         let decompressed = pglz_decompress(&data[offset + 8..offset + total_len], raw_len)?;
-        Ok((Cow::Owned(decompressed), offset + total_len))
+        Ok((
+            DecodedVarlena::Inline(Cow::Owned(decompressed)),
+            offset + total_len,
+        ))
     } else {
         Err(StorageError::InvalidTupleLayout {
             reason: "unsupported external/TOAST varlena tag",
@@ -798,6 +907,7 @@ fn estimate_uncompressed_row_bytes(values: &[Datum<'_>]) -> usize {
             Datum::Numeric(n) => 1 + n.payload_len(),
             Datum::Text(s) => 4 + s.len(),
             Datum::Bytea(b) => 4 + b.len(),
+            Datum::ToastPointer(_) => SIZEOF_TOAST_POINTER_VARLENA,
         };
     }
     est
@@ -893,6 +1003,10 @@ pub fn encode_row(
             }
             (DataType::Bytea, Datum::Bytea(bytes)) => {
                 write_varlena(bytes, try_inline_compress, data_out)?;
+            }
+            (DataType::Text | DataType::Bytea, Datum::ToastPointer(ptr)) => {
+                infomask |= heap_infomask::HEAP_HASEXTERNAL;
+                data_out.extend_from_slice(&ptr.to_varlena_bytes());
             }
             _ => {
                 return Err(StorageError::InvalidTupleLayout {
@@ -1111,36 +1225,43 @@ fn decode_non_null_at<'a>(
             let (b, next) = read_le_8(data, offset)?;
             Ok((Datum::Timestamptz(i64::from_le_bytes(b)), next))
         }
-        DataType::Numeric => {
-            let (raw, next) = read_varlena(data, offset)?;
-            let num = PgNumeric::decode_payload(&raw)?;
-            Ok((Datum::Numeric(num), next))
-        }
-        DataType::Text => {
-            let (raw, next) = read_varlena(data, offset)?;
-            let cow_str = match raw {
-                Cow::Borrowed(slice) => {
-                    let s = std::str::from_utf8(slice).map_err(|_| {
-                        StorageError::InvalidTupleLayout {
-                            reason: "invalid UTF-8 in TEXT varlena datum",
-                        }
-                    })?;
-                    Cow::Borrowed(s)
-                }
-                Cow::Owned(vec) => {
-                    let s =
-                        String::from_utf8(vec).map_err(|_| StorageError::InvalidTupleLayout {
-                            reason: "invalid UTF-8 in decompressed TEXT varlena datum",
+        DataType::Numeric => match read_varlena(data, offset)? {
+            (DecodedVarlena::Inline(raw), next) => {
+                let num = PgNumeric::decode_payload(&raw)?;
+                Ok((Datum::Numeric(num), next))
+            }
+            (DecodedVarlena::External(_), _) => Err(StorageError::InvalidTupleLayout {
+                reason: "external TOAST pointer not supported for NUMERIC attribute",
+            }),
+        },
+        DataType::Text => match read_varlena(data, offset)? {
+            (DecodedVarlena::Inline(raw), next) => {
+                let cow_str = match raw {
+                    Cow::Borrowed(slice) => {
+                        let s = std::str::from_utf8(slice).map_err(|_| {
+                            StorageError::InvalidTupleLayout {
+                                reason: "invalid UTF-8 in TEXT varlena datum",
+                            }
                         })?;
-                    Cow::Owned(s)
-                }
-            };
-            Ok((Datum::Text(cow_str), next))
-        }
-        DataType::Bytea => {
-            let (raw, next) = read_varlena(data, offset)?;
-            Ok((Datum::Bytea(raw), next))
-        }
+                        Cow::Borrowed(s)
+                    }
+                    Cow::Owned(vec) => {
+                        let s = String::from_utf8(vec).map_err(|_| {
+                            StorageError::InvalidTupleLayout {
+                                reason: "invalid UTF-8 in decompressed TEXT varlena datum",
+                            }
+                        })?;
+                        Cow::Owned(s)
+                    }
+                };
+                Ok((Datum::Text(cow_str), next))
+            }
+            (DecodedVarlena::External(ptr), next) => Ok((Datum::ToastPointer(ptr), next)),
+        },
+        DataType::Bytea => match read_varlena(data, offset)? {
+            (DecodedVarlena::Inline(raw), next) => Ok((Datum::Bytea(raw), next)),
+            (DecodedVarlena::External(ptr), next) => Ok((Datum::ToastPointer(ptr), next)),
+        },
     }
 }
 
