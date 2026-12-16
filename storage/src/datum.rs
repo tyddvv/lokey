@@ -1,11 +1,24 @@
 //! PostgreSQL physical column `Datum` encoding, `varlena` headers (`varatt.h`),
 //! base-10000 `NUMERIC` (`numeric.c`), temporal types, and schema-driven row packing (`heaptuple.c`).
 
+use std::borrow::Cow;
 use std::fmt;
 
 use crate::error::StorageError;
 use crate::page::MAX_PAGE_ITEM_SIZE;
+use crate::pglz::{pglz_compress, pglz_decompress};
 use crate::tuple::{HeapTuple, heap_infomask};
+
+/// PostgreSQL TOAST threshold (~2 KB: `BLCKSZ / 4` minus headers, matching `TOAST_TUPLE_THRESHOLD`).
+/// Rows exceeding this byte threshold trigger inline `PGLZ` attribute compression (and out-of-line
+/// TOAST chunking when a companion TOAST table is attached).
+pub const TOAST_TUPLE_THRESHOLD: usize = 2_000;
+
+/// Minimum single-attribute length eligible for inline TOAST compression (`256` bytes in PostgreSQL).
+const MIN_INLINE_COMPRESS_ATTR_LEN: usize = 256;
+
+/// Lower 30-bit mask for `va_tcinfo` raw uncompressed byte size (`VARLENA_EXTSIZE_MASK`).
+const VA_TCINFO_RAWSIZE_MASK: u32 = 0x3FFF_FFFF;
 
 // PostgreSQL `NumericChoice` header bitfield masks (`src/backend/utils/adt/numeric.c`).
 const NUMERIC_SIGN_MASK: u16 = 0xC000;
@@ -529,7 +542,11 @@ impl fmt::Display for PgNumeric {
     }
 }
 
-/// Zero-copy SQL column value (`Datum`) decoded from or ready to encode into a [`HeapTuple`].
+/// SQL column value (`Datum`) decoded from or ready to encode into a [`HeapTuple`].
+///
+/// Uncompressed inline `Text` and `Bytea` attributes borrow directly (`Cow::Borrowed`) from the
+/// pinned 8 KB page buffer with zero heap allocation, while `PGLZ`-compressed or external TOAST
+/// attributes materialize seamlessly as `Cow::Owned`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Datum<'a> {
     Null,
@@ -548,11 +565,21 @@ pub enum Datum<'a> {
     /// Microseconds since `2000-01-01 00:00:00 UTC` (`TIMESTAMP WITH TIME ZONE`).
     Timestamptz(i64),
     Numeric(PgNumeric),
-    Text(&'a str),
-    Bytea(&'a [u8]),
+    Text(Cow<'a, str>),
+    Bytea(Cow<'a, [u8]>),
 }
 
-impl Datum<'_> {
+impl<'a> Datum<'a> {
+    #[inline]
+    pub const fn text(s: &'a str) -> Self {
+        Self::Text(Cow::Borrowed(s))
+    }
+
+    #[inline]
+    pub const fn bytea(b: &'a [u8]) -> Self {
+        Self::Bytea(Cow::Borrowed(b))
+    }
+
     #[inline]
     pub const fn is_null(&self) -> bool {
         matches!(self, Self::Null)
@@ -564,10 +591,31 @@ const fn align_offset(offset: usize, align: usize) -> usize {
     (offset + (align - 1)) & !(align - 1)
 }
 
-/// Appends a PostgreSQL `varlena` field onto `out`:
-/// - Uses a 1-byte short header (`varattrib_1b`, 1-byte aligned, bit 0 = `1`) when `payload.len() <= 126`.
-/// - Uses a 4-byte aligned header (`varattrib_4b`, 4-byte `INTALIGN`, low 2 bits = `00`) when `payload.len() > 126`.
-fn write_varlena(payload: &[u8], out: &mut Vec<u8>) -> Result<(), StorageError> {
+/// Appends a PostgreSQL uncompressed `varlena` field onto `out`, or an inline `PGLZ`-compressed
+/// `va_compressed` 4-byte header (`low 2 bits == 0b10` + 4-byte `va_tcinfo`) when `try_compress` is true
+/// and `PGLZ` reduces the attribute's footprint.
+fn write_varlena(
+    payload: &[u8],
+    try_compress: bool,
+    out: &mut Vec<u8>,
+) -> Result<(), StorageError> {
+    if try_compress
+        && payload.len() >= MIN_INLINE_COMPRESS_ATTR_LEN
+        && (payload.len() as u64) <= (VA_TCINFO_RAWSIZE_MASK as u64)
+        && let Some(compressed) = pglz_compress(payload, 8)
+        && 8 + compressed.len() <= MAX_PAGE_ITEM_SIZE
+    {
+        let aligned = align_offset(out.len(), 4);
+        out.resize(aligned, 0);
+        let total_len = (8 + compressed.len()) as u32;
+        let va_header = (total_len << 2) | 0x02;
+        let va_tcinfo = (payload.len() as u32) & VA_TCINFO_RAWSIZE_MASK;
+        out.extend_from_slice(&va_header.to_le_bytes());
+        out.extend_from_slice(&va_tcinfo.to_le_bytes());
+        out.extend_from_slice(&compressed);
+        return Ok(());
+    }
+
     if payload.len() <= 126 {
         let total_len = (1 + payload.len()) as u8;
         let hdr_1b = (total_len << 1) | 0x01;
@@ -584,14 +632,67 @@ fn write_varlena(payload: &[u8], out: &mut Vec<u8>) -> Result<(), StorageError> 
         Ok(())
     } else {
         Err(StorageError::InvalidTupleLayout {
-            reason: "varlena field exceeds single-page MAX_PAGE_ITEM_SIZE (TOAST required)",
+            reason: "varlena field exceeds single-page MAX_PAGE_ITEM_SIZE (external TOAST table required)",
+        })
+    }
+}
+
+/// Skips a `varlena` attribute at `offset` in $O(1)$ without decompressing `va_compressed` payloads.
+fn skip_varlena(data: &[u8], mut offset: usize) -> Result<usize, StorageError> {
+    if offset >= data.len() {
+        return Err(StorageError::InvalidTupleLayout {
+            reason: "unexpected end of tuple data before varlena header",
+        });
+    }
+    if data[offset] == 0 {
+        offset = align_offset(offset, 4);
+        if offset >= data.len() {
+            return Err(StorageError::InvalidTupleLayout {
+                reason: "truncated padding before 4-byte varlena header",
+            });
+        }
+    }
+
+    let first = data[offset];
+    if (first & 0x01) == 0x01 && first != 0x01 {
+        let total_len = (first >> 1) as usize;
+        if total_len < 1 || offset + total_len > data.len() {
+            return Err(StorageError::InvalidTupleLayout {
+                reason: "invalid or out-of-bounds 1-byte short varlena length",
+            });
+        }
+        Ok(offset + total_len)
+    } else if (first & 0x03) == 0x00 || (first & 0x03) == 0x02 {
+        let min_hdr = if (first & 0x03) == 0x02 { 8 } else { 4 };
+        if !offset.is_multiple_of(4) || offset + min_hdr > data.len() {
+            return Err(StorageError::InvalidTupleLayout {
+                reason: "unaligned or truncated 4-byte varlena header",
+            });
+        }
+        let hdr_4b = u32::from_le_bytes([
+            data[offset],
+            data[offset + 1],
+            data[offset + 2],
+            data[offset + 3],
+        ]);
+        let total_len = (hdr_4b >> 2) as usize;
+        if total_len < min_hdr || offset + total_len > data.len() {
+            return Err(StorageError::InvalidTupleLayout {
+                reason: "invalid or out-of-bounds 4-byte varlena length",
+            });
+        }
+        Ok(offset + total_len)
+    } else {
+        Err(StorageError::InvalidTupleLayout {
+            reason: "unsupported varlena tag",
         })
     }
 }
 
 /// Reads a PostgreSQL `varlena` field starting at `offset` inside `data`, matching `att_align_pointer`
-/// (`src/include/access/tupmacs.h`), and returns `(payload_slice, next_offset)`.
-fn read_varlena(data: &[u8], mut offset: usize) -> Result<(&[u8], usize), StorageError> {
+/// (`src/include/access/tupmacs.h`), returning zero-copy `Cow::Borrowed` for uncompressed inline fields
+/// or `Cow::Owned` after `PGLZ` decompression for `va_compressed` fields.
+fn read_varlena(data: &[u8], mut offset: usize) -> Result<(Cow<'_, [u8]>, usize), StorageError> {
     if offset >= data.len() {
         return Err(StorageError::InvalidTupleLayout {
             reason: "unexpected end of tuple data before varlena header",
@@ -608,14 +709,17 @@ fn read_varlena(data: &[u8], mut offset: usize) -> Result<(&[u8], usize), Storag
     }
 
     let first = data[offset];
-    if (first & 0x01) == 0x01 {
+    if (first & 0x01) == 0x01 && first != 0x01 {
         let total_len = (first >> 1) as usize;
         if total_len < 1 || offset + total_len > data.len() {
             return Err(StorageError::InvalidTupleLayout {
                 reason: "invalid or out-of-bounds 1-byte short varlena length",
             });
         }
-        Ok((&data[offset + 1..offset + total_len], offset + total_len))
+        Ok((
+            Cow::Borrowed(&data[offset + 1..offset + total_len]),
+            offset + total_len,
+        ))
     } else if (first & 0x03) == 0x00 {
         if !offset.is_multiple_of(4) || offset + 4 > data.len() {
             return Err(StorageError::InvalidTupleLayout {
@@ -634,12 +738,69 @@ fn read_varlena(data: &[u8], mut offset: usize) -> Result<(&[u8], usize), Storag
                 reason: "invalid or out-of-bounds 4-byte varlena length",
             });
         }
-        Ok((&data[offset + 4..offset + total_len], offset + total_len))
+        Ok((
+            Cow::Borrowed(&data[offset + 4..offset + total_len]),
+            offset + total_len,
+        ))
+    } else if (first & 0x03) == 0x02 {
+        if !offset.is_multiple_of(4) || offset + 8 > data.len() {
+            return Err(StorageError::InvalidTupleLayout {
+                reason: "unaligned or truncated 4-byte compressed varlena header",
+            });
+        }
+        let va_header = u32::from_le_bytes([
+            data[offset],
+            data[offset + 1],
+            data[offset + 2],
+            data[offset + 3],
+        ]);
+        let total_len = (va_header >> 2) as usize;
+        if total_len < 8 || offset + total_len > data.len() {
+            return Err(StorageError::InvalidTupleLayout {
+                reason: "invalid or out-of-bounds compressed varlena length",
+            });
+        }
+        let va_tcinfo = u32::from_le_bytes([
+            data[offset + 4],
+            data[offset + 5],
+            data[offset + 6],
+            data[offset + 7],
+        ]);
+        let compression_id = va_tcinfo >> 30;
+        if compression_id != 0 {
+            return Err(StorageError::InvalidTupleLayout {
+                reason: "unsupported TOAST compression algorithm ID in va_tcinfo",
+            });
+        }
+        let raw_len = (va_tcinfo & VA_TCINFO_RAWSIZE_MASK) as usize;
+        let decompressed = pglz_decompress(&data[offset + 8..offset + total_len], raw_len)?;
+        Ok((Cow::Owned(decompressed), offset + total_len))
     } else {
         Err(StorageError::InvalidTupleLayout {
-            reason: "unsupported compressed/TOAST varlena tag",
+            reason: "unsupported external/TOAST varlena tag",
         })
     }
+}
+
+fn estimate_uncompressed_row_bytes(values: &[Datum<'_>]) -> usize {
+    let mut est = 24usize;
+    for v in values {
+        est += match v {
+            Datum::Null => 0,
+            Datum::Bool(_) => 1,
+            Datum::Int2(_) => 2,
+            Datum::Int4(_) | Datum::Float4(_) | Datum::Date(_) => 4,
+            Datum::Int8(_)
+            | Datum::Float8(_)
+            | Datum::Time(_)
+            | Datum::Timestamp(_)
+            | Datum::Timestamptz(_) => 8,
+            Datum::Numeric(n) => 1 + n.payload_len(),
+            Datum::Text(s) => 4 + s.len(),
+            Datum::Bytea(b) => 4 + b.len(),
+        };
+    }
+    est
 }
 
 /// Packs `values` matching `schema` into PostgreSQL heap tuple `data_out` and `null_bitmap_out`
@@ -666,6 +827,7 @@ pub fn encode_row(
         null_bitmap_out.resize(schema.len().div_ceil(8), 0);
     }
 
+    let try_inline_compress = estimate_uncompressed_row_bytes(values) > TOAST_TUPLE_THRESHOLD;
     let mut numeric_scratch = Vec::new();
 
     for (col_idx, (&ty, val)) in schema.iter().zip(values.iter()).enumerate() {
@@ -724,13 +886,13 @@ pub fn encode_row(
             (DataType::Numeric, Datum::Numeric(num)) => {
                 numeric_scratch.clear();
                 num.encode_payload(&mut numeric_scratch);
-                write_varlena(&numeric_scratch, data_out)?;
+                write_varlena(&numeric_scratch, false, data_out)?;
             }
             (DataType::Text, Datum::Text(s)) => {
-                write_varlena(s.as_bytes(), data_out)?;
+                write_varlena(s.as_bytes(), try_inline_compress, data_out)?;
             }
             (DataType::Bytea, Datum::Bytea(bytes)) => {
-                write_varlena(bytes, data_out)?;
+                write_varlena(bytes, try_inline_compress, data_out)?;
             }
             _ => {
                 return Err(StorageError::InvalidTupleLayout {
@@ -848,10 +1010,7 @@ fn skip_non_null_at(ty: DataType, data: &[u8], offset: usize) -> Result<usize, S
             }
             Ok(pos + 8)
         }
-        DataType::Numeric | DataType::Text | DataType::Bytea => {
-            let (_, next) = read_varlena(data, offset)?;
-            Ok(next)
-        }
+        DataType::Numeric | DataType::Text | DataType::Bytea => skip_varlena(data, offset),
     }
 }
 
@@ -954,15 +1113,29 @@ fn decode_non_null_at<'a>(
         }
         DataType::Numeric => {
             let (raw, next) = read_varlena(data, offset)?;
-            let num = PgNumeric::decode_payload(raw)?;
+            let num = PgNumeric::decode_payload(&raw)?;
             Ok((Datum::Numeric(num), next))
         }
         DataType::Text => {
             let (raw, next) = read_varlena(data, offset)?;
-            let s = std::str::from_utf8(raw).map_err(|_| StorageError::InvalidTupleLayout {
-                reason: "invalid UTF-8 in TEXT varlena datum",
-            })?;
-            Ok((Datum::Text(s), next))
+            let cow_str = match raw {
+                Cow::Borrowed(slice) => {
+                    let s = std::str::from_utf8(slice).map_err(|_| {
+                        StorageError::InvalidTupleLayout {
+                            reason: "invalid UTF-8 in TEXT varlena datum",
+                        }
+                    })?;
+                    Cow::Borrowed(s)
+                }
+                Cow::Owned(vec) => {
+                    let s =
+                        String::from_utf8(vec).map_err(|_| StorageError::InvalidTupleLayout {
+                            reason: "invalid UTF-8 in decompressed TEXT varlena datum",
+                        })?;
+                    Cow::Owned(s)
+                }
+            };
+            Ok((Datum::Text(cow_str), next))
         }
         DataType::Bytea => {
             let (raw, next) = read_varlena(data, offset)?;
@@ -1056,8 +1229,8 @@ mod tests {
             Datum::Timestamp(850_747_080_000_000), // 2026-12-16 14:38:00
             Datum::Timestamptz(850_727_280_000_000), // 2026-12-16 09:08:00 UTC
             Datum::Null,
-            Datum::Text("postgres"),
-            Datum::Bytea(&big_blob),
+            Datum::text("postgres"),
+            Datum::bytea(&big_blob),
             Datum::Int4(-99),
         ];
 
@@ -1099,5 +1272,45 @@ mod tests {
             decode_column(&schema, &parsed, 6).expect("col 6"),
             Datum::Null
         );
+    }
+
+    #[test]
+    fn inline_toast_pglz_compresses_12kb_text_into_single_8kb_page() {
+        let schema = [DataType::Int4, DataType::Text, DataType::Int4];
+        // 12 KB repetitive text exceeds BLCKSZ (8192 B), so uncompressed it could NEVER fit on a page!
+        // With >2KB TOAST inline PGLZ (`va_compressed`), it compresses below 500 B and fits easily!
+        let large_text = "PostgreSQL TOAST inline va_compressed PGLZ payload line.\n".repeat(220);
+        assert!(large_text.len() > 12_000);
+
+        let values = [Datum::Int4(7), Datum::text(&large_text), Datum::Int4(99)];
+        let mut data = Vec::new();
+        let mut nulls = Vec::new();
+        let infomask = encode_row(&schema, &values, &mut data, &mut nulls).expect("compressed ok");
+        assert!(data.len() < 1_000);
+
+        let hdr = crate::tuple::HeapTupleHeaderData {
+            t_xmin: 5,
+            t_xmax: 0,
+            t_cid: 0,
+            t_ctid: lokey_common::ItemPointerData::INVALID,
+            t_infomask2: schema.len() as u16,
+            t_infomask: infomask,
+            t_hoff: crate::tuple::HeapTupleHeaderData::compute_hoff(schema.len() as u16, false),
+        };
+        let mut page = crate::page::Page::new_heap();
+        let (slot, _) = page
+            .insert_heap_tuple(0, &hdr, None, &data)
+            .expect("fits in 8KB page");
+        let tup = page.get_heap_tuple(slot).expect("ok").expect("live");
+
+        // `decode_column` on col 2 skips col 1 in O(1) without decompressing col 1!
+        assert_eq!(
+            decode_column(&schema, &tup, 2).expect("col 2"),
+            Datum::Int4(99)
+        );
+
+        let mut decoded = Vec::new();
+        decode_row(&schema, &tup, &mut decoded).expect("decode compressed row");
+        assert_eq!(decoded, values);
     }
 }
