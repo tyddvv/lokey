@@ -1,0 +1,24 @@
+msrv = "1.88.0"
+
+# Enforce strict panic/stdout hygiene in kernel crates while allowing concise assertions in tests.
+allow-dbg-in-tests = true
+allow-expect-in-tests = true
+allow-print-in-tests = true
+allow-unwrap-in-tests = true
+
+too-many-arguments-threshold = 8
+type-complexity-threshold = 300
+
+doc-valid-idents = [
+    "ARIES",
+    "BTree",
+    "GiB",
+    "KiB",
+    "Lokey",
+    "MVCC",
+    "MiB",
+    "NVMe",
+    "PostgreSQL",
+    "Postgres",
+    "SIMD",
+]
