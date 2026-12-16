@@ -386,7 +386,7 @@ mod tests {
 
     #[test]
     fn byte_23_null_bitmap_is_not_clobbered_by_header_padding() {
-        // 7 columns (like btc_usdt_trades) WITH a null bitmap:
+        // 7 columns (<= 8 attributes) WITH a null bitmap:
         // t_bits occupies byte 23, so 23 + 1 = 24 -> MAXALIGN(24) = 24 (`t_hoff == 24`!).
         let natts = 7u16;
         let hoff = HeapTupleHeaderData::compute_hoff(natts, true);
