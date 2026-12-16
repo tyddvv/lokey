@@ -372,6 +372,163 @@ impl Page {
         Ok(Some(&self.bytes[off..off + len]))
     }
 
+    /// Fetches a mutable byte slice for the live `LpFlags::Normal` item at 1-based `offset_num`.
+    /// Returns `Ok(None)` if the slot is `Unused`, `Redirect`, or `Dead`.
+    pub fn get_item_mut(
+        &mut self,
+        offset_num: OffsetNumber,
+    ) -> Result<Option<&mut [u8]>, StorageError> {
+        self.validate_header()?;
+        let lp = self
+            .get_item_id(offset_num)
+            .ok_or(StorageError::InvalidOffsetNumber(offset_num))?;
+
+        if !lp.is_normal() {
+            return Ok(None);
+        }
+
+        let off = lp.lp_off() as usize;
+        let len = lp.lp_len() as usize;
+        let upper = self.header().pd_upper as usize;
+        let special = self.header().pd_special as usize;
+
+        if off < upper || !off.is_multiple_of(MAXALIGN) || off.saturating_add(len) > special {
+            return Err(StorageError::PageCorrupted {
+                reason: "line pointer target falls outside aligned tuple region",
+            });
+        }
+
+        Ok(Some(&mut self.bytes[off..off + len]))
+    }
+
+    /// Transitions a 1-based line pointer slot to `LP_DEAD` (`lp_off = 0, lp_len = 0`),
+    /// detaching its dead tuple storage for reclamation by [`Self::repair_fragmentation`]
+    /// (`ItemIdSetDead` in PostgreSQL).
+    pub fn mark_item_dead(&mut self, offset_num: OffsetNumber) -> Result<(), StorageError> {
+        self.validate_header()?;
+        if offset_num < FIRST_OFFSET_NUMBER || (offset_num as usize) > self.max_offset_number() {
+            return Err(StorageError::InvalidOffsetNumber(offset_num));
+        }
+        let idx = (offset_num - 1) as usize;
+        self.line_pointers_mut()[idx] = ItemIdData::new(0, LpFlags::Dead, 0);
+        Ok(())
+    }
+
+    /// Transitions a 1-based line pointer slot to `LP_REDIRECT` pointing to `target_offset`
+    /// within the same page for Heap-Only Tuple (HOT) chains (`ItemIdSetRedirect` in PostgreSQL).
+    pub fn set_item_redirect(
+        &mut self,
+        offset_num: OffsetNumber,
+        target_offset: OffsetNumber,
+    ) -> Result<(), StorageError> {
+        self.validate_header()?;
+        let max_off = self.max_offset_number();
+        if offset_num < FIRST_OFFSET_NUMBER || (offset_num as usize) > max_off {
+            return Err(StorageError::InvalidOffsetNumber(offset_num));
+        }
+        if target_offset < FIRST_OFFSET_NUMBER || (target_offset as usize) > max_off {
+            return Err(StorageError::InvalidOffsetNumber(target_offset));
+        }
+        let idx = (offset_num - 1) as usize;
+        self.line_pointers_mut()[idx] = ItemIdData::new(target_offset, LpFlags::Redirect, 0);
+        Ok(())
+    }
+
+    /// Marks a 1-based line pointer slot as `LP_UNUSED` and sets `PD_HAS_FREE_LINES`
+    /// so future insertions recycle the slot (`ItemIdSetUnused` in PostgreSQL).
+    pub fn mark_item_unused(&mut self, offset_num: OffsetNumber) -> Result<(), StorageError> {
+        self.validate_header()?;
+        if offset_num < FIRST_OFFSET_NUMBER || (offset_num as usize) > self.max_offset_number() {
+            return Err(StorageError::InvalidOffsetNumber(offset_num));
+        }
+        let idx = (offset_num - 1) as usize;
+        self.line_pointers_mut()[idx] = ItemIdData::UNUSED;
+        self.header_mut().pd_flags |= pd_flags::PD_HAS_FREE_LINES;
+        Ok(())
+    }
+
+    /// Compacts all live (`LpFlags::Normal`) items tightly toward `pd_special`, reclaiming
+    /// fragmented holes left by `LP_DEAD`, `LP_REDIRECT`, and `LP_UNUSED` slots, and truncates
+    /// any trailing `LP_UNUSED` line pointers (`PageRepairFragmentation` in PostgreSQL).
+    ///
+    /// Returns the total increase in contiguous `[pd_lower..pd_upper]` free bytes.
+    pub fn repair_fragmentation(&mut self) -> Result<usize, StorageError> {
+        self.validate_header()?;
+        let old_free = (self.header().pd_upper as usize) - (self.header().pd_lower as usize);
+        let old_upper = self.header().pd_upper as usize;
+        let special = self.header().pd_special as usize;
+        let nlines = self.max_offset_number();
+
+        let mut scratch = [0u8; BLCKSZ];
+        let mut new_upper = special;
+        let mut last_used_count = 0usize;
+        let mut has_unused_before_end = false;
+
+        // First validate and pack every LP_NORMAL payload into `scratch` from `special` downward.
+        for idx in 0..nlines {
+            let lp = self.line_pointers()[idx];
+            match lp.lp_flags() {
+                LpFlags::Unused => {}
+                LpFlags::Dead | LpFlags::Redirect => {
+                    last_used_count = idx + 1;
+                }
+                LpFlags::Normal => {
+                    last_used_count = idx + 1;
+                    let off = lp.lp_off() as usize;
+                    let len = lp.lp_len() as usize;
+                    if off < old_upper
+                        || !off.is_multiple_of(MAXALIGN)
+                        || off.saturating_add(len) > special
+                    {
+                        return Err(StorageError::PageCorrupted {
+                            reason: "line pointer target out of bounds during defragmentation",
+                        });
+                    }
+                    let aligned_len = maxalign(len);
+                    if new_upper.saturating_sub(aligned_len)
+                        < SIZEOF_PAGE_HEADER + nlines * size_of::<ItemIdData>()
+                    {
+                        return Err(StorageError::PageCorrupted {
+                            reason: "overlapping live items exceed page capacity",
+                        });
+                    }
+                    new_upper -= aligned_len;
+                    scratch[new_upper..new_upper + len]
+                        .copy_from_slice(&self.bytes[off..off + len]);
+                    self.line_pointers_mut()[idx] =
+                        ItemIdData::new(new_upper as u16, LpFlags::Normal, len as u16);
+                }
+            }
+        }
+
+        for idx in 0..last_used_count {
+            if self.line_pointers()[idx].lp_flags() == LpFlags::Unused {
+                has_unused_before_end = true;
+                break;
+            }
+        }
+
+        let new_lower = SIZEOF_PAGE_HEADER + last_used_count * size_of::<ItemIdData>();
+        // Zero newly freed line-pointer tail and unallocated free space, then copy compacted tuples.
+        self.bytes[new_lower..new_upper].fill(0);
+        self.bytes[new_upper..special].copy_from_slice(&scratch[new_upper..special]);
+
+        let hdr = self.header_mut();
+        hdr.pd_lower = new_lower as u16;
+        hdr.pd_upper = new_upper as u16;
+        if has_unused_before_end {
+            hdr.pd_flags |= pd_flags::PD_HAS_FREE_LINES;
+        } else {
+            hdr.pd_flags &= !pd_flags::PD_HAS_FREE_LINES;
+        }
+        if new_upper > new_lower {
+            hdr.pd_flags &= !pd_flags::PD_PAGE_FULL;
+        }
+
+        let new_free = new_upper - new_lower;
+        Ok(new_free.saturating_sub(old_free))
+    }
+
     /// Inserts a serialized item (e.g., an encoded heap or index tuple) into the page,
     /// placing the payload at an 8-byte `MAXALIGN` boundary growing upward from `pd_upper`
     /// and returning its 1-based [`OffsetNumber`] (`PageAddItem` in PostgreSQL).

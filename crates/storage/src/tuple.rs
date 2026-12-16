@@ -2,10 +2,10 @@
 
 use std::mem::{align_of, size_of};
 
-use lokey_common::{CommandId, ItemPointerData, OffsetNumber, TxnId};
+use lokey_common::{BlockNumber, CommandId, ItemPointerData, OffsetNumber, TxnId};
 
 use crate::error::StorageError;
-use crate::page::{MAXALIGN, Page, maxalign};
+use crate::page::{MAXALIGN, Page, maxalign, pd_flags};
 
 /// Logical byte size of [`HeapTupleHeaderData`] fields (`0..23`) prior to `t_bits`.
 ///
@@ -241,6 +241,126 @@ impl Page {
             Some(raw) => HeapTuple::parse(raw).map(Some),
             None => Ok(None),
         }
+    }
+
+    /// Safely mutates the 23-byte [`HeapTupleHeaderData`] of the live tuple at `offset_num`
+    /// in-place without disturbing byte 23 (`null_bitmap`) or recalculating `t_hoff`.
+    ///
+    /// Returns `Ok(false)` if `offset_num` is not `LpFlags::Normal`.
+    pub fn mutate_heap_tuple_header<F>(
+        &mut self,
+        offset_num: OffsetNumber,
+        mutate_fn: F,
+    ) -> Result<bool, StorageError>
+    where
+        F: FnOnce(&mut HeapTupleHeaderData),
+    {
+        let Some(raw) = self.get_item_mut(offset_num)? else {
+            return Ok(false);
+        };
+
+        // Validate current tuple layout and snapshot the 23-byte header onto the stack.
+        let (mut hdr_copy, orig_hoff, orig_natts, orig_has_nulls) = {
+            let parsed = HeapTuple::parse(raw)?;
+            (
+                *parsed.header,
+                parsed.header.t_hoff,
+                parsed.header.natts(),
+                parsed.header.has_nulls(),
+            )
+        };
+
+        mutate_fn(&mut hdr_copy);
+
+        // Structural layout bits (`t_hoff`, `natts`, `HEAP_HASNULL`) determine payload offset
+        // and cannot change during an in-place header update.
+        if hdr_copy.t_hoff != orig_hoff
+            || hdr_copy.natts() != orig_natts
+            || hdr_copy.has_nulls() != orig_has_nulls
+        {
+            return Err(StorageError::InvalidTupleLayout {
+                reason: "in-place header mutation cannot alter t_hoff, natts, or HEAP_HASNULL",
+            });
+        }
+
+        let mut raw_hdr = [0u8; SIZEOF_HEAP_TUPLE_HEADER];
+        hdr_copy.write_header_bytes(&mut raw_hdr);
+        raw[..SIZEOF_HEAP_TUPLE_HEADER].copy_from_slice(&raw_hdr);
+        Ok(true)
+    }
+
+    /// Encodes a heap tuple, allocates a line-pointer slot on `self` (located at `block_num`),
+    /// stamps the tuple's `t_ctid` in-place to point to its own `(block_num, slot)` address
+    /// (PostgreSQL `heap_insert` self-`ctid` invariant), clears `PD_ALL_VISIBLE`, and returns
+    /// `(slot, self_ctid)`.
+    pub fn insert_heap_tuple(
+        &mut self,
+        block_num: BlockNumber,
+        header: &HeapTupleHeaderData,
+        null_bitmap: Option<&[u8]>,
+        data: &[u8],
+    ) -> Result<(OffsetNumber, ItemPointerData), StorageError> {
+        let mut scratch = Vec::with_capacity((header.t_hoff as usize) + data.len());
+        HeapTuple::encode(header, null_bitmap, data, &mut scratch)?;
+        let slot = self.add_item(&scratch)?;
+        let self_tid = ItemPointerData::new(block_num, slot);
+
+        self.mutate_heap_tuple_header(slot, |hdr| {
+            hdr.t_ctid = self_tid;
+        })?;
+        self.header_mut().pd_flags &= !pd_flags::PD_ALL_VISIBLE;
+        Ok((slot, self_tid))
+    }
+
+    /// Marks the live tuple at `offset_num` as deleted by `(deleter_xid, cid)` in-place
+    /// (`t_xmax = deleter_xid`, `t_cid = cid`, clearing `XMAX_INVALID`/`XMAX_COMMITTED` hint bits)
+    /// and clears `PD_ALL_VISIBLE`.
+    pub fn mark_tuple_deleted(
+        &mut self,
+        offset_num: OffsetNumber,
+        deleter_xid: TxnId,
+        cid: CommandId,
+    ) -> Result<bool, StorageError> {
+        let updated = self.mutate_heap_tuple_header(offset_num, |hdr| {
+            hdr.t_xmax = deleter_xid;
+            hdr.t_cid = cid;
+            hdr.t_infomask &= !(heap_infomask::HEAP_XMAX_INVALID
+                | heap_infomask::HEAP_XMAX_COMMITTED
+                | heap_infomask::HEAP_XMAX_LOCK_ONLY);
+        })?;
+        if updated {
+            self.header_mut().pd_flags &= !pd_flags::PD_ALL_VISIBLE;
+        }
+        Ok(updated)
+    }
+
+    /// Marks the old tuple version at `offset_num` as updated by `(updater_xid, cid)`,
+    /// chaining its `t_ctid` forward to `new_tid` (and setting `HEAP_HOT_UPDATED` if `is_hot`),
+    /// and clears `PD_ALL_VISIBLE`.
+    pub fn mark_tuple_updated(
+        &mut self,
+        offset_num: OffsetNumber,
+        updater_xid: TxnId,
+        cid: CommandId,
+        new_tid: ItemPointerData,
+        is_hot: bool,
+    ) -> Result<bool, StorageError> {
+        let updated = self.mutate_heap_tuple_header(offset_num, |hdr| {
+            hdr.t_xmax = updater_xid;
+            hdr.t_cid = cid;
+            hdr.t_ctid = new_tid;
+            hdr.t_infomask &= !(heap_infomask::HEAP_XMAX_INVALID
+                | heap_infomask::HEAP_XMAX_COMMITTED
+                | heap_infomask::HEAP_XMAX_LOCK_ONLY);
+            hdr.t_infomask |= heap_infomask::HEAP_UPDATED;
+            if is_hot {
+                hdr.t_infomask2 |= heap_infomask2::HEAP_HOT_UPDATED;
+            }
+        })?;
+        if updated {
+            self.header_mut().pd_flags &= !pd_flags::PD_ALL_VISIBLE;
+        }
+        Ok(updated)
     }
 }
 
