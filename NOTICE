@@ -1,0 +1,17 @@
+Lokey
+Copyright 2026 Lokey Contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+-------------------------------------------------------------------------------
+Third-Party Design & Format Attributions
+-------------------------------------------------------------------------------
+
+PostgreSQL On-Disk Format & Algorithms:
+Lokey implements clean-room Rust data structures and storage algorithms modeled
+after PostgreSQL's physical page, heap tuple, free space map, visibility map,
+and FNV-1a page checksum specifications.
+
+PostgreSQL is Copyright (c) 1996-2026, PostgreSQL Global Development Group,
+and Copyright (c) 1994, The Regents of the University of California,
+distributed under The PostgreSQL License.

@@ -59,7 +59,7 @@ impl DataType {
 
 /// PostgreSQL `NUMERIC_SHORT` base-10000 arbitrary-precision decimal value (`numeric.c`).
 ///
-/// Value equals: $(-1)^{\text{neg}} \times \sum_{i=0}^{n-1} \text{digits}[i] \times 10000^{\text{weight} - i}$,
+/// Value equals `(-1)^neg * sum_{i=0..n-1}(digits[i] * 10000^(weight - i))`,
 /// formatted to `dscale` decimal places (`0..=63`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgNumeric {

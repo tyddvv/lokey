@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check formatting
+        run: make fmt-check
+
+      - name: Run Clippy
+        run: ./run_clippy.sh
+
+      - name: Run unit & integration tests
+        run: make test
+
+      - name: Build Rustdoc
+        run: make doc

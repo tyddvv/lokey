@@ -1,0 +1,26 @@
+# Normalize text files to LF across platforms
+* text=auto eol=lf
+
+# Rust diff function context headers
+*.rs text diff=rust
+
+# Configuration, scripts, and build definitions
+*.toml text
+*.md text
+*.sh text eol=lf
+*.sql text
+*.yml text
+*.yaml text
+Makefile text eol=lf
+
+# Collapse lockfile diffs on GitHub PR reviews
+Cargo.lock linguist-generated=true
+
+# Binary assets and database storage artifacts
+*.png binary
+*.jpg binary
+*.ico binary
+*.seg binary
+*.wal binary
+*.clog binary
+*.snap binary

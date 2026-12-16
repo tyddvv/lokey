@@ -45,8 +45,10 @@ Every top-level crate owns an isolated database kernel layer and must respect th
 Every change must pass formatting, strict Clippy lints (`-D warnings`), and the full test suite before committing:
 
 ```sh
+make verify
+# or individually:
 cargo fmt --all -- --check
-cargo clippy-all
+./run_clippy.sh
 cargo test-all
 ```
 
