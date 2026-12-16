@@ -21,7 +21,10 @@ pub use checksum::{crc32c, pg_checksum_page};
 pub use cluster::ClusterDataDir;
 pub use config::PgConfig;
 pub use control::{ControlFileData, DbState, PG_CONTROL_FILE_SIZE, PG_CONTROL_VERSION};
-pub use datum::{DataType, Datum, PgNumeric, decode_column, decode_row, encode_row};
+pub use datum::{
+    DataType, Datum, MAX_TIME_OF_DAY_MICROS, NumericSign, POSTGRES_EPOCH_UNIX_DAYS,
+    POSTGRES_EPOCH_UNIX_MICROS, PgNumeric, decode_column, decode_row, encode_row,
+};
 pub use error::StorageError;
 pub use fsm::{FSM_BLOCKS_PER_PAGE, FSM_GRAIN_BYTES, FreeSpaceMap, FsmPage};
 pub use page::{

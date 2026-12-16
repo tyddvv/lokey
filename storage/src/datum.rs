@@ -1,5 +1,5 @@
 //! PostgreSQL physical column `Datum` encoding, `varlena` headers (`varatt.h`),
-//! base-10000 `NUMERIC` (`numeric.c`), and schema-driven row packing (`heaptuple.c`).
+//! base-10000 `NUMERIC` (`numeric.c`), temporal types, and schema-driven row packing (`heaptuple.c`).
 
 use std::fmt;
 
@@ -7,14 +7,38 @@ use crate::error::StorageError;
 use crate::page::MAX_PAGE_ITEM_SIZE;
 use crate::tuple::{HeapTuple, heap_infomask};
 
-// PostgreSQL `NUMERIC_SHORT` bitfield masks (`src/backend/utils/adt/numeric.c`).
-const NUMERIC_SHORT_FLAG: u16 = 0x8000;
-const NUMERIC_FLAG_MASK: u16 = 0xC000;
+// PostgreSQL `NumericChoice` header bitfield masks (`src/backend/utils/adt/numeric.c`).
+const NUMERIC_SIGN_MASK: u16 = 0xC000;
+const NUMERIC_POS: u16 = 0x0000;
+const NUMERIC_NEG: u16 = 0x4000;
+const NUMERIC_SHORT: u16 = 0x8000;
+const NUMERIC_SPECIAL: u16 = 0xC000;
+
+// `NUMERIC_SHORT` (2-byte header) sub-masks.
 const NUMERIC_SHORT_SIGN_MASK: u16 = 0x2000;
-const NUMERIC_SHORT_DSCALE_SHIFT: u16 = 7;
 const NUMERIC_SHORT_DSCALE_MASK: u16 = 0x1F80;
-const NUMERIC_SHORT_MAX_DSCALE: u8 = 63;
+const NUMERIC_SHORT_DSCALE_SHIFT: u16 = 7;
+const NUMERIC_SHORT_MAX_DSCALE: u16 = 63;
+
+// `NUMERIC_LONG` (4-byte header) sub-masks (`dscale` up to 16383).
+const NUMERIC_DSCALE_MASK: u16 = 0x3FFF;
+
+// `NUMERIC_SPECIAL` (`NaN`, `+Infinity`, `-Infinity` in PG 14+) sub-masks.
+const NUMERIC_EXT_SIGN_MASK: u16 = 0xF000;
+const NUMERIC_NAN: u16 = 0xC000;
+const NUMERIC_PINF: u16 = 0xD000;
+const NUMERIC_NINF: u16 = 0xF000;
+
 const NUMERIC_BASE: i128 = 10_000;
+
+/// Days between Unix epoch (`1970-01-01`) and PostgreSQL internal epoch (`2000-01-01`).
+pub const POSTGRES_EPOCH_UNIX_DAYS: i32 = 10_957;
+
+/// Microseconds between Unix epoch (`1970-01-01T00:00:00Z`) and PostgreSQL epoch (`2000-01-01T00:00:00Z`).
+pub const POSTGRES_EPOCH_UNIX_MICROS: i64 = 946_684_800_000_000;
+
+/// Maximum valid `TIME` value in microseconds (`24:00:00.000000`, permitted by PostgreSQL).
+pub const MAX_TIME_OF_DAY_MICROS: i64 = 86_400_000_000;
 
 /// Physical SQL column types supported by the heap tuple row codec.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,9 +51,19 @@ pub enum DataType {
     Int4,
     /// `BIGINT` / `INT8` (`8` bytes, 8-byte aligned).
     Int8,
-    /// `DOUBLE PRECISION` / `FLOAT8` (`8` bytes IEEE-754, 8-byte aligned).
+    /// `REAL` / `FLOAT4` (`4` bytes IEEE-754 single-precision, 4-byte aligned).
+    Float4,
+    /// `DOUBLE PRECISION` / `FLOAT8` (`8` bytes IEEE-754 double-precision, 8-byte aligned).
     Float8,
-    /// `NUMERIC(p, s)` (`varlena` header + base-10000 `NUMERIC_SHORT` digits).
+    /// `DATE` (`4` bytes signed `i32` days since `2000-01-01`, 4-byte aligned).
+    Date,
+    /// `TIME` (`8` bytes signed `i64` microseconds since `00:00:00`, 8-byte aligned).
+    Time,
+    /// `TIMESTAMP` (`8` bytes signed `i64` microseconds since `2000-01-01 00:00:00`, 8-byte aligned).
+    Timestamp,
+    /// `TIMESTAMPTZ` (`8` bytes signed `i64` microseconds since `2000-01-01 00:00:00 UTC`, 8-byte aligned).
+    Timestamptz,
+    /// `NUMERIC(p, s)` / `DECIMAL(p, s)` (`varlena` header + base-10000 `NumericChoice` payload).
     Numeric,
     /// `TEXT` / `VARCHAR` (`varlena` header + UTF-8 payload).
     Text,
@@ -51,47 +85,96 @@ impl DataType {
         match self {
             Self::Boolean => 1,
             Self::Int2 => 2,
-            Self::Int4 | Self::Numeric | Self::Text | Self::Bytea => 4,
-            Self::Int8 | Self::Float8 => 8,
+            Self::Int4 | Self::Float4 | Self::Date | Self::Numeric | Self::Text | Self::Bytea => 4,
+            Self::Int8 | Self::Float8 | Self::Time | Self::Timestamp | Self::Timestamptz => 8,
         }
     }
 }
 
-/// PostgreSQL `NUMERIC_SHORT` base-10000 arbitrary-precision decimal value (`numeric.c`).
+/// Sign and special-value tag of a PostgreSQL [`PgNumeric`] (`Positive`, `Negative`, `NaN`, `±Infinity`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NumericSign {
+    Pos,
+    Neg,
+    NaN,
+    PosInf,
+    NegInf,
+}
+
+/// PostgreSQL base-10000 arbitrary-precision decimal value (`src/backend/utils/adt/numeric.c`).
 ///
-/// Value equals `(-1)^neg * sum_{i=0..n-1}(digits[i] * 10000^(weight - i))`,
-/// formatted to `dscale` decimal places (`0..=63`).
+/// Matches the 5-component PostgreSQL `Numeric` structure:
+/// - `ndigits`: `digits.len()` (number of base-10000 `u16` digits stored)
+/// - `weight`: power of `10,000` of the first digit `digits[0]`
+/// - `dscale`: display scale factor (number of digits after the decimal point)
+/// - `sign`: [`NumericSign`] (`Pos`, `Neg`, `NaN`, `PosInf`, `NegInf`)
+/// - `digits`: base-10000 digit array (`0..10_000`), stripped of leading/trailing zero groups
+///
+/// Finite values equal `(-1)^neg * sum_{i=0..n-1}(digits[i] * 10000^(weight - i))`.
+/// Automatically uses PostgreSQL's compact 2-byte `NUMERIC_SHORT` header when `dscale <= 63`
+/// and `weight` is in `-64..=63`, falling back to the 4-byte `NUMERIC_LONG` header otherwise.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgNumeric {
-    is_negative: bool,
-    /// Power of `10,000` corresponding to `digits[0]` (`-64..=63`).
-    weight: i8,
-    /// Display scale (digits after decimal point, `0..=63`).
-    dscale: u8,
-    /// Base-10000 digits (`0..10_000`), stripped of leading and trailing zero groups.
+    sign: NumericSign,
+    weight: i16,
+    dscale: u16,
     digits: Vec<u16>,
 }
 
 impl PgNumeric {
-    /// Constructs a `PgNumeric` from a scaled signed integer `unscaled / 10^dscale`
-    /// (for example, BTC price `64231.50000000` is `from_scaled_i128(6_423_150_000_000, 8)`).
-    pub fn from_scaled_i128(unscaled: i128, dscale: u8) -> Result<Self, StorageError> {
-        if dscale > NUMERIC_SHORT_MAX_DSCALE {
+    /// PostgreSQL `NUMERIC 'NaN'` constant.
+    pub const fn nan() -> Self {
+        Self {
+            sign: NumericSign::NaN,
+            weight: 0,
+            dscale: 0,
+            digits: Vec::new(),
+        }
+    }
+
+    /// PostgreSQL `NUMERIC 'Infinity'` constant.
+    pub const fn pos_infinity() -> Self {
+        Self {
+            sign: NumericSign::PosInf,
+            weight: 0,
+            dscale: 0,
+            digits: Vec::new(),
+        }
+    }
+
+    /// PostgreSQL `NUMERIC '-Infinity'` constant.
+    pub const fn neg_infinity() -> Self {
+        Self {
+            sign: NumericSign::NegInf,
+            weight: 0,
+            dscale: 0,
+            digits: Vec::new(),
+        }
+    }
+
+    /// Constructs a finite `PgNumeric` from a scaled signed integer `unscaled / 10^dscale`
+    /// (for example, `64231.50000000` is `from_scaled_i128(6_423_150_000_000, 8)`).
+    pub fn from_scaled_i128(unscaled: i128, dscale: u16) -> Result<Self, StorageError> {
+        if dscale > NUMERIC_DSCALE_MASK {
             return Err(StorageError::InvalidTupleLayout {
-                reason: "PgNumeric dscale exceeds NUMERIC_SHORT 6-bit limit (63)",
+                reason: "PgNumeric dscale exceeds PostgreSQL 14-bit limit (16383)",
             });
         }
 
         if unscaled == 0 {
             return Ok(Self {
-                is_negative: false,
+                sign: NumericSign::Pos,
                 weight: 0,
                 dscale,
                 digits: Vec::new(),
             });
         }
 
-        let is_negative = unscaled < 0;
+        let sign = if unscaled < 0 {
+            NumericSign::Neg
+        } else {
+            NumericSign::Pos
+        };
         let mut abs_val = unscaled.unsigned_abs();
 
         // Align the fractional portion to a base-10000 (4 decimal digits) boundary.
@@ -112,12 +195,10 @@ impl PgNumeric {
         }
         rev_digits.reverse();
 
-        let weight_i16 = (rev_digits.len() as i16) - (frac_groups as i16) - 1;
-        if !(-64..=63).contains(&weight_i16) {
-            return Err(StorageError::InvalidTupleLayout {
-                reason: "PgNumeric base-10000 weight outside NUMERIC_SHORT 7-bit range (-64..=63)",
-            });
-        }
+        let weight_i32 = (rev_digits.len() as i32) - (frac_groups as i32) - 1;
+        let weight = i16::try_from(weight_i32).map_err(|_| StorageError::InvalidTupleLayout {
+            reason: "PgNumeric base-10000 weight overflows 16-bit signed range",
+        })?;
 
         // Strip trailing zero base-10000 groups (does not change `weight` of `digits[0]`).
         while rev_digits.last() == Some(&0) {
@@ -125,22 +206,69 @@ impl PgNumeric {
         }
 
         Ok(Self {
-            is_negative,
-            weight: weight_i16 as i8,
+            sign,
+            weight,
             dscale,
             digits: rev_digits,
         })
     }
 
-    /// Converts `self` back into a fixed-point `i128` scaled by `10^target_scale`, truncating
-    /// extra fractional digits if `target_scale` is smaller than the stored precision.
-    pub fn to_scaled_i128(&self, target_scale: u8) -> Result<i128, StorageError> {
+    /// Constructs a `PgNumeric` directly from explicit base-10000 components.
+    pub fn from_parts(
+        sign: NumericSign,
+        weight: i16,
+        dscale: u16,
+        mut digits: Vec<u16>,
+    ) -> Result<Self, StorageError> {
+        if dscale > NUMERIC_DSCALE_MASK {
+            return Err(StorageError::InvalidTupleLayout {
+                reason: "PgNumeric dscale exceeds PostgreSQL 14-bit limit (16383)",
+            });
+        }
+        if matches!(
+            sign,
+            NumericSign::NaN | NumericSign::PosInf | NumericSign::NegInf
+        ) {
+            return Ok(Self {
+                sign,
+                weight: 0,
+                dscale: 0,
+                digits: Vec::new(),
+            });
+        }
+        if digits.iter().any(|&d| d >= 10_000) {
+            return Err(StorageError::InvalidTupleLayout {
+                reason: "PgNumeric base-10000 digit must be < 10000",
+            });
+        }
+        while digits.last() == Some(&0) {
+            digits.pop();
+        }
+        let normalized_sign = if digits.is_empty() {
+            NumericSign::Pos
+        } else {
+            sign
+        };
+        Ok(Self {
+            sign: normalized_sign,
+            weight: if digits.is_empty() { 0 } else { weight },
+            dscale,
+            digits,
+        })
+    }
+
+    /// Converts a finite `PgNumeric` back into a fixed-point `i128` scaled by `10^target_scale`.
+    pub fn to_scaled_i128(&self, target_scale: u16) -> Result<i128, StorageError> {
+        if !self.is_finite() {
+            return Err(StorageError::InvalidTupleLayout {
+                reason: "cannot convert NaN or Infinity PgNumeric to scaled i128",
+            });
+        }
         if self.digits.is_empty() {
             return Ok(0);
         }
 
         let last_group_power = (self.weight as i32) - (self.digits.len() as i32) + 1;
-        // Accumulate digits as an integer at scale `max(0, -last_group_power * 4)`.
         let mut acc: i128 = 0;
         for &d in &self.digits {
             acc = acc
@@ -151,8 +279,6 @@ impl PgNumeric {
                 })?;
         }
 
-        // `acc` currently represents `value * 10^(-last_group_power * 4)`.
-        // Target wants `value * 10^target_scale`, so shift by `decimal_shift` powers of 10.
         let current_scale = -last_group_power * 4;
         let decimal_shift = (target_scale as i32) - current_scale;
 
@@ -170,22 +296,46 @@ impl PgNumeric {
             }
         }
 
-        Ok(if self.is_negative { -acc } else { acc })
+        Ok(if self.sign == NumericSign::Neg {
+            -acc
+        } else {
+            acc
+        })
     }
 
     #[inline]
-    pub const fn dscale(&self) -> u8 {
-        self.dscale
+    pub const fn sign(&self) -> NumericSign {
+        self.sign
+    }
+
+    #[inline]
+    pub const fn is_finite(&self) -> bool {
+        matches!(self.sign, NumericSign::Pos | NumericSign::Neg)
+    }
+
+    #[inline]
+    pub const fn is_nan(&self) -> bool {
+        matches!(self.sign, NumericSign::NaN)
     }
 
     #[inline]
     pub const fn is_negative(&self) -> bool {
-        self.is_negative
+        matches!(self.sign, NumericSign::Neg | NumericSign::NegInf)
     }
 
     #[inline]
-    pub const fn weight(&self) -> i8 {
+    pub const fn dscale(&self) -> u16 {
+        self.dscale
+    }
+
+    #[inline]
+    pub const fn weight(&self) -> i16 {
         self.weight
+    }
+
+    #[inline]
+    pub fn ndigits(&self) -> usize {
+        self.digits.len()
     }
 
     #[inline]
@@ -193,31 +343,73 @@ impl PgNumeric {
         &self.digits
     }
 
-    /// Encoded `NUMERIC_SHORT` payload size (excluding the outer 1-byte or 4-byte `varlena` header).
     #[inline]
-    pub fn payload_len(&self) -> usize {
-        2 + self.digits.len() * 2
+    const fn fits_short_header(&self) -> bool {
+        self.is_finite()
+            && self.dscale <= NUMERIC_SHORT_MAX_DSCALE
+            && self.weight >= -64
+            && self.weight <= 63
     }
 
-    /// Serializes the `NUMERIC_SHORT` header + base-10000 digits into `out`.
-    pub fn encode_payload(&self, out: &mut Vec<u8>) {
-        let sign_bit = if self.is_negative {
-            NUMERIC_SHORT_SIGN_MASK
+    /// Encoded `NumericChoice` payload size (excluding the outer 1-byte or 4-byte `varlena` header).
+    #[inline]
+    pub fn payload_len(&self) -> usize {
+        if !self.is_finite() {
+            2
+        } else if self.fits_short_header() {
+            2 + self.digits.len() * 2
         } else {
-            0
-        };
-        let dscale_bits =
-            ((self.dscale as u16) << NUMERIC_SHORT_DSCALE_SHIFT) & NUMERIC_SHORT_DSCALE_MASK;
-        let weight_bits = (self.weight as i16 as u16) & 0x007F;
-        let n_header = NUMERIC_SHORT_FLAG | sign_bit | dscale_bits | weight_bits;
+            4 + self.digits.len() * 2
+        }
+    }
 
-        out.extend_from_slice(&n_header.to_le_bytes());
+    /// Serializes the PostgreSQL `NumericChoice` (`NUMERIC_SHORT`, `NUMERIC_LONG`, or `NUMERIC_SPECIAL`)
+    /// header + base-10000 digits into `out`.
+    pub fn encode_payload(&self, out: &mut Vec<u8>) {
+        match self.sign {
+            NumericSign::NaN => {
+                out.extend_from_slice(&NUMERIC_NAN.to_le_bytes());
+                return;
+            }
+            NumericSign::PosInf => {
+                out.extend_from_slice(&NUMERIC_PINF.to_le_bytes());
+                return;
+            }
+            NumericSign::NegInf => {
+                out.extend_from_slice(&NUMERIC_NINF.to_le_bytes());
+                return;
+            }
+            NumericSign::Pos | NumericSign::Neg => {}
+        }
+
+        if self.fits_short_header() {
+            let sign_bit = if self.sign == NumericSign::Neg {
+                NUMERIC_SHORT_SIGN_MASK
+            } else {
+                0
+            };
+            let dscale_bits =
+                (self.dscale << NUMERIC_SHORT_DSCALE_SHIFT) & NUMERIC_SHORT_DSCALE_MASK;
+            let weight_bits = (self.weight as u16) & 0x007F;
+            let n_header = NUMERIC_SHORT | sign_bit | dscale_bits | weight_bits;
+            out.extend_from_slice(&n_header.to_le_bytes());
+        } else {
+            let sign_bits = if self.sign == NumericSign::Neg {
+                NUMERIC_NEG
+            } else {
+                NUMERIC_POS
+            };
+            let n_sign_dscale = sign_bits | (self.dscale & NUMERIC_DSCALE_MASK);
+            out.extend_from_slice(&n_sign_dscale.to_le_bytes());
+            out.extend_from_slice(&self.weight.to_le_bytes());
+        }
+
         for &digit in &self.digits {
             out.extend_from_slice(&digit.to_le_bytes());
         }
     }
 
-    /// Decodes a `NUMERIC_SHORT` payload from raw `varlena` content bytes.
+    /// Decodes a PostgreSQL `NumericChoice` payload from raw `varlena` content bytes.
     pub fn decode_payload(raw: &[u8]) -> Result<Self, StorageError> {
         if raw.len() < 2 || !raw.len().is_multiple_of(2) {
             return Err(StorageError::InvalidTupleLayout {
@@ -225,43 +417,99 @@ impl PgNumeric {
             });
         }
 
-        let n_header = u16::from_le_bytes([raw[0], raw[1]]);
-        if (n_header & NUMERIC_FLAG_MASK) != NUMERIC_SHORT_FLAG {
+        let first_word = u16::from_le_bytes([raw[0], raw[1]]);
+        match first_word & NUMERIC_SIGN_MASK {
+            NUMERIC_SPECIAL => {
+                if raw.len() != 2 {
+                    return Err(StorageError::InvalidTupleLayout {
+                        reason: "special NaN/Inf PgNumeric must not carry trailing digits",
+                    });
+                }
+                let sign = match first_word & NUMERIC_EXT_SIGN_MASK {
+                    NUMERIC_NAN => NumericSign::NaN,
+                    NUMERIC_PINF => NumericSign::PosInf,
+                    NUMERIC_NINF => NumericSign::NegInf,
+                    _ => {
+                        return Err(StorageError::InvalidTupleLayout {
+                            reason: "unrecognized NUMERIC_SPECIAL bit pattern",
+                        });
+                    }
+                };
+                Ok(Self {
+                    sign,
+                    weight: 0,
+                    dscale: 0,
+                    digits: Vec::new(),
+                })
+            }
+            NUMERIC_SHORT => {
+                let sign = if (first_word & NUMERIC_SHORT_SIGN_MASK) != 0 {
+                    NumericSign::Neg
+                } else {
+                    NumericSign::Pos
+                };
+                let dscale = (first_word & NUMERIC_SHORT_DSCALE_MASK) >> NUMERIC_SHORT_DSCALE_SHIFT;
+                let raw_weight7 = (first_word & 0x007F) as u8;
+                let weight = (((raw_weight7 << 1) as i8) >> 1) as i16;
+                let digits = decode_base10000_digits(&raw[2..])?;
+                Ok(Self {
+                    sign,
+                    weight,
+                    dscale,
+                    digits,
+                })
+            }
+            NUMERIC_POS | NUMERIC_NEG => {
+                if raw.len() < 4 {
+                    return Err(StorageError::InvalidTupleLayout {
+                        reason: "NUMERIC_LONG payload must be at least 4 bytes",
+                    });
+                }
+                let sign = if (first_word & NUMERIC_SIGN_MASK) == NUMERIC_NEG {
+                    NumericSign::Neg
+                } else {
+                    NumericSign::Pos
+                };
+                let dscale = first_word & NUMERIC_DSCALE_MASK;
+                let weight = i16::from_le_bytes([raw[2], raw[3]]);
+                let digits = decode_base10000_digits(&raw[4..])?;
+                Ok(Self {
+                    sign,
+                    weight,
+                    dscale,
+                    digits,
+                })
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+fn decode_base10000_digits(raw_digits: &[u8]) -> Result<Vec<u16>, StorageError> {
+    let ndigits = raw_digits.len() / 2;
+    let mut digits = Vec::with_capacity(ndigits);
+    for i in 0..ndigits {
+        let off = i * 2;
+        let d = u16::from_le_bytes([raw_digits[off], raw_digits[off + 1]]);
+        if d >= 10_000 {
             return Err(StorageError::InvalidTupleLayout {
-                reason: "unsupported non-NUMERIC_SHORT header format",
+                reason: "PgNumeric digit >= 10000",
             });
         }
-
-        let is_negative = (n_header & NUMERIC_SHORT_SIGN_MASK) != 0;
-        let dscale = ((n_header & NUMERIC_SHORT_DSCALE_MASK) >> NUMERIC_SHORT_DSCALE_SHIFT) as u8;
-        let raw_weight7 = (n_header & 0x007F) as u8;
-        // Sign-extend 7-bit two's complement integer (`-64..=63`).
-        let weight = ((raw_weight7 << 1) as i8) >> 1;
-
-        let ndigits = (raw.len() - 2) / 2;
-        let mut digits = Vec::with_capacity(ndigits);
-        for i in 0..ndigits {
-            let off = 2 + i * 2;
-            let d = u16::from_le_bytes([raw[off], raw[off + 1]]);
-            if d >= 10_000 {
-                return Err(StorageError::InvalidTupleLayout {
-                    reason: "PgNumeric digit >= 10000",
-                });
-            }
-            digits.push(d);
-        }
-
-        Ok(Self {
-            is_negative,
-            weight,
-            dscale,
-            digits,
-        })
+        digits.push(d);
     }
+    Ok(digits)
 }
 
 impl fmt::Display for PgNumeric {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.sign {
+            NumericSign::NaN => return f.write_str("NaN"),
+            NumericSign::PosInf => return f.write_str("Infinity"),
+            NumericSign::NegInf => return f.write_str("-Infinity"),
+            NumericSign::Pos | NumericSign::Neg => {}
+        }
+
         let scaled = self.to_scaled_i128(self.dscale).map_err(|_| fmt::Error)?;
         if scaled < 0 {
             f.write_str("-")?;
@@ -289,7 +537,16 @@ pub enum Datum<'a> {
     Int2(i16),
     Int4(i32),
     Int8(i64),
+    Float4(f32),
     Float8(f64),
+    /// Days since `2000-01-01` (`POSTGRES_EPOCH_UNIX_DAYS` = `10,957` days after `1970-01-01`).
+    Date(i32),
+    /// Microseconds since `00:00:00` (`0..=MAX_TIME_OF_DAY_MICROS`).
+    Time(i64),
+    /// Microseconds since `2000-01-01 00:00:00` without time zone.
+    Timestamp(i64),
+    /// Microseconds since `2000-01-01 00:00:00 UTC` (`TIMESTAMP WITH TIME ZONE`).
+    Timestamptz(i64),
     Numeric(PgNumeric),
     Text(&'a str),
     Bytea(&'a [u8]),
@@ -341,9 +598,6 @@ fn read_varlena(data: &[u8], mut offset: usize) -> Result<(&[u8], usize), Storag
         });
     }
 
-    // In PostgreSQL `att_align_pointer`: a `0x00` byte at an unaligned offset is zero-padding
-    // preceding a 4-byte `INTALIGN` varlena header, whereas a 1-byte short varlena header
-    // always has bit 0 set (`!= 0`).
     if data[offset] == 0 {
         offset = align_offset(offset, 4);
         if offset >= data.len() {
@@ -390,9 +644,6 @@ fn read_varlena(data: &[u8], mut offset: usize) -> Result<(&[u8], usize), Storag
 
 /// Packs `values` matching `schema` into PostgreSQL heap tuple `data_out` and `null_bitmap_out`
 /// (`heap_fill_tuple`), returning the `t_infomask` structural flags (`HEAP_HASNULL`, `HEAP_HASVARWIDTH`).
-///
-/// If no `Datum::Null` is present in `values`, `null_bitmap_out` is cleared and `HEAP_HASNULL`
-/// is omitted (saving the NULL bitmap when possible, identical to PostgreSQL).
 pub fn encode_row(
     schema: &[DataType],
     values: &[Datum<'_>],
@@ -419,7 +670,6 @@ pub fn encode_row(
 
     for (col_idx, (&ty, val)) in schema.iter().zip(values.iter()).enumerate() {
         if val.is_null() {
-            // In PostgreSQL `t_bits`, bit == 0 indicates NULL and zero bytes are emitted to `data_out`.
             continue;
         }
 
@@ -439,12 +689,29 @@ pub fn encode_row(
                 data_out.resize(aligned, 0);
                 data_out.extend_from_slice(&v.to_le_bytes());
             }
-            (DataType::Int4, Datum::Int4(v)) => {
+            (DataType::Int4, Datum::Int4(v)) | (DataType::Date, Datum::Date(v)) => {
                 let aligned = align_offset(data_out.len(), 4);
                 data_out.resize(aligned, 0);
                 data_out.extend_from_slice(&v.to_le_bytes());
             }
-            (DataType::Int8, Datum::Int8(v)) => {
+            (DataType::Float4, Datum::Float4(v)) => {
+                let aligned = align_offset(data_out.len(), 4);
+                data_out.resize(aligned, 0);
+                data_out.extend_from_slice(&v.to_bits().to_le_bytes());
+            }
+            (DataType::Int8, Datum::Int8(v))
+            | (DataType::Timestamp, Datum::Timestamp(v))
+            | (DataType::Timestamptz, Datum::Timestamptz(v)) => {
+                let aligned = align_offset(data_out.len(), 8);
+                data_out.resize(aligned, 0);
+                data_out.extend_from_slice(&v.to_le_bytes());
+            }
+            (DataType::Time, Datum::Time(v)) => {
+                if !(0..=MAX_TIME_OF_DAY_MICROS).contains(v) {
+                    return Err(StorageError::InvalidTupleLayout {
+                        reason: "TIME value outside 00:00:00..=24:00:00 microsecond range",
+                    });
+                }
                 let aligned = align_offset(data_out.len(), 8);
                 data_out.resize(aligned, 0);
                 data_out.extend_from_slice(&v.to_le_bytes());
@@ -559,16 +826,20 @@ fn skip_non_null_at(ty: DataType, data: &[u8], offset: usize) -> Result<usize, S
             }
             Ok(pos + 2)
         }
-        DataType::Int4 => {
+        DataType::Int4 | DataType::Float4 | DataType::Date => {
             let pos = align_offset(offset, 4);
             if pos + 4 > data.len() {
                 return Err(StorageError::InvalidTupleLayout {
-                    reason: "truncated INT4 datum",
+                    reason: "truncated 4-byte datum",
                 });
             }
             Ok(pos + 4)
         }
-        DataType::Int8 | DataType::Float8 => {
+        DataType::Int8
+        | DataType::Float8
+        | DataType::Time
+        | DataType::Timestamp
+        | DataType::Timestamptz => {
             let pos = align_offset(offset, 8);
             if pos + 8 > data.len() {
                 return Err(StorageError::InvalidTupleLayout {
@@ -582,6 +853,41 @@ fn skip_non_null_at(ty: DataType, data: &[u8], offset: usize) -> Result<usize, S
             Ok(next)
         }
     }
+}
+
+fn read_le_4(data: &[u8], offset: usize) -> Result<([u8; 4], usize), StorageError> {
+    let pos = align_offset(offset, 4);
+    if pos + 4 > data.len() {
+        return Err(StorageError::InvalidTupleLayout {
+            reason: "truncated 4-byte aligned datum",
+        });
+    }
+    Ok((
+        [data[pos], data[pos + 1], data[pos + 2], data[pos + 3]],
+        pos + 4,
+    ))
+}
+
+fn read_le_8(data: &[u8], offset: usize) -> Result<([u8; 8], usize), StorageError> {
+    let pos = align_offset(offset, 8);
+    if pos + 8 > data.len() {
+        return Err(StorageError::InvalidTupleLayout {
+            reason: "truncated 8-byte aligned datum",
+        });
+    }
+    Ok((
+        [
+            data[pos],
+            data[pos + 1],
+            data[pos + 2],
+            data[pos + 3],
+            data[pos + 4],
+            data[pos + 5],
+            data[pos + 6],
+            data[pos + 7],
+        ],
+        pos + 8,
+    ))
 }
 
 fn decode_non_null_at<'a>(
@@ -609,52 +915,42 @@ fn decode_non_null_at<'a>(
             Ok((Datum::Int2(v), pos + 2))
         }
         DataType::Int4 => {
-            let pos = align_offset(offset, 4);
-            if pos + 4 > data.len() {
-                return Err(StorageError::InvalidTupleLayout {
-                    reason: "truncated INT4 datum",
-                });
-            }
-            let v = i32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
-            Ok((Datum::Int4(v), pos + 4))
+            let (b, next) = read_le_4(data, offset)?;
+            Ok((Datum::Int4(i32::from_le_bytes(b)), next))
+        }
+        DataType::Float4 => {
+            let (b, next) = read_le_4(data, offset)?;
+            Ok((Datum::Float4(f32::from_bits(u32::from_le_bytes(b))), next))
+        }
+        DataType::Date => {
+            let (b, next) = read_le_4(data, offset)?;
+            Ok((Datum::Date(i32::from_le_bytes(b)), next))
         }
         DataType::Int8 => {
-            let pos = align_offset(offset, 8);
-            if pos + 8 > data.len() {
-                return Err(StorageError::InvalidTupleLayout {
-                    reason: "truncated INT8 datum",
-                });
-            }
-            let v = i64::from_le_bytes([
-                data[pos],
-                data[pos + 1],
-                data[pos + 2],
-                data[pos + 3],
-                data[pos + 4],
-                data[pos + 5],
-                data[pos + 6],
-                data[pos + 7],
-            ]);
-            Ok((Datum::Int8(v), pos + 8))
+            let (b, next) = read_le_8(data, offset)?;
+            Ok((Datum::Int8(i64::from_le_bytes(b)), next))
         }
         DataType::Float8 => {
-            let pos = align_offset(offset, 8);
-            if pos + 8 > data.len() {
+            let (b, next) = read_le_8(data, offset)?;
+            Ok((Datum::Float8(f64::from_bits(u64::from_le_bytes(b))), next))
+        }
+        DataType::Time => {
+            let (b, next) = read_le_8(data, offset)?;
+            let v = i64::from_le_bytes(b);
+            if !(0..=MAX_TIME_OF_DAY_MICROS).contains(&v) {
                 return Err(StorageError::InvalidTupleLayout {
-                    reason: "truncated FLOAT8 datum",
+                    reason: "decoded TIME outside 00:00:00..=24:00:00 microsecond range",
                 });
             }
-            let bits = u64::from_le_bytes([
-                data[pos],
-                data[pos + 1],
-                data[pos + 2],
-                data[pos + 3],
-                data[pos + 4],
-                data[pos + 5],
-                data[pos + 6],
-                data[pos + 7],
-            ]);
-            Ok((Datum::Float8(f64::from_bits(bits)), pos + 8))
+            Ok((Datum::Time(v), next))
+        }
+        DataType::Timestamp => {
+            let (b, next) = read_le_8(data, offset)?;
+            Ok((Datum::Timestamp(i64::from_le_bytes(b)), next))
+        }
+        DataType::Timestamptz => {
+            let (b, next) = read_le_8(data, offset)?;
+            Ok((Datum::Timestamptz(i64::from_le_bytes(b)), next))
         }
         DataType::Numeric => {
             let (raw, next) = read_varlena(data, offset)?;
@@ -680,50 +976,87 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pg_numeric_base_10000_round_trips_btc_usdt_values() {
-        // BTC price: 64231.50000000 (scale 8)
-        let price = PgNumeric::from_scaled_i128(6_423_150_000_000, 8).expect("valid numeric");
-        assert_eq!(price.weight(), 1);
-        assert_eq!(price.digits(), &[6, 4231, 5000]);
-        assert_eq!(price.to_string(), "64231.50000000");
-        assert_eq!(price.to_scaled_i128(8).expect("scale 8"), 6_423_150_000_000);
+    fn pg_numeric_short_long_and_nan_round_trip() {
+        // Positive decimal: 64231.50000000 (scale 8) -> NUMERIC_SHORT
+        let amount = PgNumeric::from_scaled_i128(6_423_150_000_000, 8).expect("valid numeric");
+        assert_eq!(amount.ndigits(), 3);
+        assert_eq!(amount.weight(), 1);
+        assert_eq!(amount.digits(), &[6, 4231, 5000]);
+        assert_eq!(amount.to_string(), "64231.50000000");
+        assert_eq!(
+            amount.to_scaled_i128(8).expect("scale 8"),
+            6_423_150_000_000
+        );
 
-        // Small BTC qty: 0.00125000 (scale 8)
-        let qty = PgNumeric::from_scaled_i128(125_000, 8).expect("valid qty");
-        assert_eq!(qty.weight(), -1);
-        assert_eq!(qty.digits(), &[12, 5000]);
-        assert_eq!(qty.to_string(), "0.00125000");
+        // Fractional value < 1: 0.00125000 (scale 8)
+        let frac = PgNumeric::from_scaled_i128(125_000, 8).expect("valid fractional");
+        assert_eq!(frac.weight(), -1);
+        assert_eq!(frac.digits(), &[12, 5000]);
+        assert_eq!(frac.to_string(), "0.00125000");
 
-        // Negative net flow: -250432.12345678
-        let flow = PgNumeric::from_scaled_i128(-25_043_212_345_678, 8).expect("valid neg");
+        // Negative decimal: -250432.12345678
+        let delta = PgNumeric::from_scaled_i128(-25_043_212_345_678, 8).expect("valid neg");
         let mut buf = Vec::new();
-        flow.encode_payload(&mut buf);
+        delta.encode_payload(&mut buf);
         let decoded = PgNumeric::decode_payload(&buf).expect("decode ok");
-        assert_eq!(decoded, flow);
+        assert_eq!(decoded, delta);
         assert_eq!(decoded.to_string(), "-250432.12345678");
 
-        // Zero value: 0.00000000 -> 0 digits (2-byte header only!)
+        // Zero value: 0.00000000 -> 0 digits (2-byte header only)
         let zero = PgNumeric::from_scaled_i128(0, 8).expect("zero");
         assert!(zero.digits().is_empty());
         assert_eq!(zero.payload_len(), 2);
         assert_eq!(zero.to_string(), "0.00000000");
+
+        // Arbitrary precision beyond NUMERIC_SHORT (dscale = 120 > 63, weight = 100 > 63) -> NUMERIC_LONG!
+        let huge = PgNumeric::from_parts(NumericSign::Neg, 100, 120, vec![42, 9999]).expect("long");
+        assert_eq!(huge.payload_len(), 4 + 4);
+        buf.clear();
+        huge.encode_payload(&mut buf);
+        assert_eq!(PgNumeric::decode_payload(&buf).expect("decode long"), huge);
+
+        // Special values: NaN, +Infinity, -Infinity
+        for special in [
+            PgNumeric::nan(),
+            PgNumeric::pos_infinity(),
+            PgNumeric::neg_infinity(),
+        ] {
+            buf.clear();
+            special.encode_payload(&mut buf);
+            assert_eq!(buf.len(), 2);
+            assert_eq!(
+                PgNumeric::decode_payload(&buf).expect("decode special"),
+                special
+            );
+        }
+        assert_eq!(PgNumeric::nan().to_string(), "NaN");
     }
 
     #[test]
-    fn mixed_alignment_and_long_4b_varlena_round_trip() {
+    fn mixed_alignment_float4_temporal_and_long_4b_varlena_round_trip() {
         let schema = [
             DataType::Boolean,
+            DataType::Float4,
+            DataType::Date,
+            DataType::Time,
+            DataType::Timestamp,
+            DataType::Timestamptz,
             DataType::Int8,
             DataType::Text,
             DataType::Bytea,
             DataType::Int4,
         ];
-        // 300-byte blob forces a 4-byte `varattrib_4b` header with `INTALIGN` padding!
-        let big_blob = [0xABu8; 252]; // total_len = 256 -> low byte of (256 << 2) is 0x00!
+        // 252-byte blob -> total_len = 256 -> 4-byte `varattrib_4b` header with `INTALIGN` padding!
+        let big_blob = [0xABu8; 252];
         let values = [
             Datum::Bool(true),
+            Datum::Float4(3.25_f32),
+            Datum::Date(9_845),          // 2026-12-16 (days since 2000-01-01)
+            Datum::Time(52_680_000_000), // 14:38:00.000000
+            Datum::Timestamp(850_747_080_000_000), // 2026-12-16 14:38:00
+            Datum::Timestamptz(850_727_280_000_000), // 2026-12-16 09:08:00 UTC
             Datum::Null,
-            Datum::Text("BTCUSDT"),
+            Datum::Text("postgres"),
             Datum::Bytea(&big_blob),
             Datum::Int4(-99),
         ];
@@ -743,8 +1076,6 @@ mod tests {
             t_infomask: infomask,
             t_hoff: crate::tuple::HeapTupleHeaderData::compute_hoff(schema.len() as u16, true),
         };
-        let mut raw_tup = Vec::new();
-        HeapTuple::encode(&hdr, Some(&nulls), &data, &mut raw_tup).expect("tuple encode");
 
         let mut page = crate::page::Page::new_heap();
         let (slot, _) = page
@@ -757,11 +1088,15 @@ mod tests {
         assert_eq!(out, values);
 
         assert_eq!(
-            decode_column(&schema, &parsed, 4).expect("col 4"),
+            decode_column(&schema, &parsed, 5).expect("col 5"),
+            Datum::Timestamptz(850_727_280_000_000)
+        );
+        assert_eq!(
+            decode_column(&schema, &parsed, 9).expect("col 9"),
             Datum::Int4(-99)
         );
         assert_eq!(
-            decode_column(&schema, &parsed, 1).expect("col 1"),
+            decode_column(&schema, &parsed, 6).expect("col 6"),
             Datum::Null
         );
     }
